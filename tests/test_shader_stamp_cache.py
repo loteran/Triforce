@@ -7,6 +7,7 @@ import ast
 import hashlib
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -21,9 +22,15 @@ BUILD_SCRIPT = ROOT / "nx2" / "build.py"
 
 def production_code(path):
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    names = {"tree_headers", "vk_sources", "flag_text", "object_key", "strip_comments", "translation_text", "translation_stamp"}
-    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    assert {n.name for n in functions} == names
+    # ((11-21, the performance audit's LIFT-10) vk_pgo_flags: the renderer's own files' profile flags, which the jobs ask for)
+    names = {"tree_headers", "vk_sources", "flag_text", "object_key", "strip_comments", "translation_text", "translation_stamp",
+             "vk_pgo_flags"}
+    # ((Triforce) renderer_deps and its helpers and globals: the renderer's files keyed by their depfile's headers)
+    later = {"renderer_deps", "depfile_paths", "depfile_of", "kept_depfile"}
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names | later]
+    assert names <= {n.name for n in functions}
+    functions = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id in ("HEADER_EXTS", "_HEADER_DIGESTS", "DEPFILE_JOBS", "DEPFILES") for t in n.targets)] + functions
     main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
     # Execute the real branch that hashes the translator, chooses per-source flags/deps and appends Vulkan jobs.
     branches = [n for n in ast.walk(main) if isinstance(n, ast.If) and any(
@@ -89,9 +96,10 @@ class ShaderStampCacheTests(unittest.TestCase):
             path.write_bytes(text.encode())
         self.code = production_code(BUILD_SCRIPT)
 
-    def jobs(self, linux, version="fixture", release=False, ngx="", mingw="llvm-mingw", fsr=False):
+    def jobs(self, linux, version="fixture", release=False, ngx="", mingw="llvm-mingw", fsr=False, vk_pgo=""):
         namespace = {
-            "os": os, "hashlib": hashlib,
+            "VK_PGO": vk_pgo,   # ((11-21, LIFT-10) RX_VK_PGO: "", "gen" or a profile's path)
+            "os": os, "re": re, "hashlib": hashlib, "OBJ_CACHE": str(self.root / "objcache"),
             "GPU": str(self.root / "gpu"), "POSIX": str(self.root / "host/posix"), "HOST": str(self.root / "host"),
             "LINUX": linux, "CPU": ["-march=x86-64"],
             "kit": SimpleNamespace(ROOT=str(self.root), HERE=str(self.root / "nx2")),
@@ -107,6 +115,7 @@ class ShaderStampCacheTests(unittest.TestCase):
             # (the back end's branch makes its logo header and fonts file itself since #1567: no files written here)
             "logo_rgba": SimpleNamespace(write=lambda path: ""),
             "ui_fonts": SimpleNamespace(write=lambda path: None),
+            "reshade_fx": SimpleNamespace(build_jobs=lambda *args, **kwargs: []),
             "NGX_SDK": ngx,   # ("": no NVIDIA NGX SDK, vk_dlss.cpp built without DLSS, as by default)
             "NGX_MSVC_RT": "vk_ngx_msvc_rt.cpp",
             "FSR": fsr,   # (HOOKSHOT_FSR=1: vk_fsr4.cpp built with AMD FSR 4)
@@ -207,6 +216,37 @@ class ShaderStampCacheTests(unittest.TestCase):
                 self.assertEqual({n for n, j in ngx.items() if "-DHOOKSHOT_NGX" in j["flags"]},
                                  {"gpu/vk/vk_dlss.cpp"} | ({"gpu/vk/vk_ngx_msvc_rt.cpp"} if mingw and not linux else set()))
                 self.assertEqual(self.changed(plain, {n: ngx[n] for n in plain}), {"gpu/vk/vk_dlss.cpp"})
+
+    def test_a_renderer_profile_reaches_only_the_renderers_own_files(self):
+        # ((11-21, the performance audit's LIFT-10) RX_VK_PGO=<file>: the back end's own files are built with the profile; the
+        # vendored translator, ImGui, zstd and the fonts are not; the same profile at another path is no new key, another
+        # profile is; and the shader stamp, which hashes the translator's text and not the flags, does not move)
+        one, moved, other = self.root / "a.profdata", self.root / "elsewhere" / "a.profdata", self.root / "b.profdata"
+        moved.parent.mkdir()
+        one.write_bytes(b"one profile"), moved.write_bytes(b"one profile"), other.write_bytes(b"another profile")
+        own = {"gpu/vk/vk_shader.cpp", "gpu/vk/vk_bank.cpp", "gpu/vk/vk_draw.cpp"}
+        for linux in (False, True):
+            with self.subTest(linux=linux):
+                plain = self.jobs(linux)
+                profiled = self.jobs(linux, vk_pgo=str(one))
+                changed = self.changed(plain, profiled)
+                self.assertTrue(own <= changed, changed)
+                for name in changed:
+                    # (the back end's own: gpu/vk's files and the two texture decoders it compiles with them)
+                    self.assertTrue(name.startswith("gpu/") and "/eden/" not in name and "/sirit/" not in name, name)
+                    self.assertTrue(any(f.startswith("-fprofile-instr-use=") for f in profiled[name]["flags"]), name)
+                self.assertEqual(self.changed(profiled, self.jobs(linux, vk_pgo=str(moved))), set())
+                self.assertEqual(self.changed(profiled, self.jobs(linux, vk_pgo=str(other))), changed)
+                stamp = lambda jobs: [f for f in jobs["gpu/vk/vk_shader.cpp"]["flags"] if "SHADER_STAMP" in f or "TRANSLATION" in f]
+                self.assertEqual(stamp(plain), stamp(profiled))
+                self.assertTrue(stamp(plain))
+                (self.root / "host/pgo_rt.c").write_bytes(b"int pgo;")   # (the counters' writer, which a counting DLL compiles)
+                counting = self.jobs(False, vk_pgo="gen") if not linux else None
+                if counting is not None:   # (Windows: the counters' writer joins the DLL)
+                    self.assertIn("host/pgo_rt.c", counting)
+                    self.assertIn('-DPGO_ENV="RX_VK_PGO_FILE"', counting["host/pgo_rt.c"]["flags"])
+                    self.assertIn("-fprofile-instr-generate", counting["gpu/vk/vk_draw.cpp"]["flags"])
+                    self.assertNotIn("-fprofile-instr-generate", counting["gpu/vk/eden/translate.cpp"]["flags"])
 
     def test_fsr_reaches_only_vk_fsr4(self):
         for linux in (False, True):

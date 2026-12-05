@@ -75,9 +75,14 @@ bool is_merged(const int*) { return false; }
 int merged_step(const int*, int v, int) { return v; }
 void merged_store(const int*) {}
 void merged_sync() {}
+namespace fps_levels { inline int step(int v, int) { return v; } }   /* ((Triforce) the FPS counter's levels and Auto (this PC): set_row's, not reached here */
+void auto_row_set(const int*) {}
 namespace mr { constexpr int kMax = 8; }
 void restart_values(int*) {}
 struct { void note(const int*) {} } restart_state;
+/* ((Triforce, 11-26) the rows taken at Apply: their state told of a change, as the restart's */
+void apply_values(int*) {}
+struct { void note(const int*) {} } apply_state;
 %(is_slider)s
 %(stops)s
 %(snap)s
@@ -90,8 +95,18 @@ unsigned upscalers_available() { return 1; }
 unsigned fg_engines_available() { return 1; }
 namespace fgengine { constexpr int kEngineRows = 4; int step_row(int v, int, unsigned) { return v; } }
 void mic_chosen() {}
-// (set_row steps the Output row through vk_menu.cpp's step_output_choice (#1144): not what this checks)
-int step_output_choice(int id, int dir) { return id + dir; }
+int output_pick;   // (the Output device row: its device is told to the host, not run here)
+bool output_forced() { return false; }
+void output_chosen() {}
+void prompts_at_once(const Row&) {}
+namespace reshade_menu {   // ((Triforce) the ReShade preset rows: the renderer's, not run here
+int user_pick;
+void preset_chosen() {}
+void user_picked() {}
+}
+// (set_row steps the Output row through vk_menu.cpp's output_step, its choices (#1144): not what this checks)
+struct { unsigned w, h; } remembered_custom{};
+bool output_step(int, bool) { return false; }
 %(set_row)s
 /* (menu_tick's arrows: Left, Right, and Enter as Right; a click on the value's left or right half presses them) */
 void arrow(Row& r, bool right) { %(arrow)s }

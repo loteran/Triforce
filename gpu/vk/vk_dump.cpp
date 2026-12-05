@@ -1,6 +1,7 @@
 // Frame dumps (vk_dump.h): each step's image blitted (nearest) into a small RGBA32 image of its numeric kind and copied
 // to host memory with the submission; written once the submission completed.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,9 @@
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
+// ((Triforce, 11-22, the performance audit's DESC-06, after Source A's) The frame being recorded is dumped: read inline by
+// dump_on() (vk_dump.h), which every draw asks. It was this file's own `armed`, behind a call
+bool dump_armed = false;
 namespace {
 
 enum Kind { KIND_FLOAT, KIND_UINT, KIND_SINT };
@@ -37,7 +41,6 @@ struct Item {
 
 std::vector<int64_t> targets;   // the presents whose next frame is dumped
 std::vector<int> counts;        // (and how many frames from there: RX_VK_DUMP=<present>+<count>)
-bool armed = false;
 int64_t armed_present = 0, armed_until = 0;
 int seq = 0;
 std::vector<Item> items;
@@ -246,10 +249,6 @@ void write_item(Item& it) {
 
 } // namespace
 
-bool dump_on() {
-    return armed;
-}
-
 int dump_seq() {
     return seq;
 }
@@ -267,10 +266,23 @@ void dump_present(int64_t presents) {
                 if (*q == ',') q++;
             }
     }
-    if (armed) logf("vk: dump of the frame after present %lld: %d steps so far", (long long)armed_present, seq);
-    if (armed && presents < armed_until) return;   // (a run of frames: one folder, steps numbered on)
-    armed = std::find(targets.begin(), targets.end(), presents) != targets.end();
-    if (!armed) return;
+    // ((11-28) lab: <RX_VK_DUMP_DIR>/dump.now: the next frame dumped, the file removed. Checked twice a second)
+    if (const char* d = getenv("RX_VK_DUMP_DIR"); d && presents >= 0 && !dump_armed) {
+        static auto next = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() >= next) {
+            next = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            const std::string trigger = std::string(d) + "/dump.now";
+            if (FILE* f = fopen(trigger.c_str(), "rb")) {
+                fclose(f);
+                std::remove(trigger.c_str());
+                targets.push_back(presents + 1), counts.push_back(1);
+            }
+        }
+    }
+    if (dump_armed) logf("vk: dump of the frame after present %lld: %d steps so far", (long long)armed_present, seq);
+    if (dump_armed && presents < armed_until) return;   // (a run of frames: one folder, steps numbered on)
+    dump_armed = std::find(targets.begin(), targets.end(), presents) != targets.end();
+    if (!dump_armed) return;
     armed_present = presents;
     armed_until = presents + 1;
     for (size_t i = 0; i < targets.size(); i++)
@@ -312,7 +324,7 @@ bool step_wanted(int step, const char* what) {
 }
 
 void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t layer, const char* what) {
-    if (!armed || !tex || !tex->image || tex->samples != VK_SAMPLE_COUNT_1_BIT) return;
+    if (!dump_armed || !tex || !tex->image || tex->samples != VK_SAMPLE_COUNT_1_BIT) return;
     if (!step_wanted(seq, what)) return void(seq++);
     // (RX_VK_DUMP_DEPTH_ONLY=1: the passes' colour targets left out, depth only (per-draw dumps of big targets fit))
     static const bool depth_only = getenv("RX_VK_DUMP_DEPTH_ONLY") != nullptr;
@@ -420,7 +432,7 @@ std::vector<BufItem> buf_items;
 } // namespace
 
 void dump_buffer(VkCommandBuffer cmd, VkBuffer src, VkDeviceSize off, VkDeviceSize n, const char* what) {
-    if (!armed || !src || !n) return;
+    if (!dump_armed || !src || !n) return;
     n = std::min<VkDeviceSize>(n, 65536) & ~3ull;
     if (!n) return;
     BufItem it;

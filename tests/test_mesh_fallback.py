@@ -182,7 +182,7 @@ def main():
         raise SystemExit("the fallback still makes a record and payload pair for every program")
     if "fallback_buffers()[&p]" in draw:
         raise SystemExit("the fallback buffers are still keyed by the program")
-    if "(!p.fallback || dw().prog == &p)" not in draw or "dw().prog = &p;" not in draw:
+    if "(!p.fallback || dw().prog == &p)" not in draw or "dwr.prog = &p;" not in draw:   # ((11-22, DESC-20) build_descriptors' dw(), taken once)
         raise SystemExit("a fallback draw reusing its descriptors after a dispatch pushes the dispatch's at the compute bind point")
     if "VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT" not in VMA.read_text(encoding="utf-8"):
         raise SystemExit("the allocator does not make the fallback's buffers addressable")
@@ -198,7 +198,7 @@ def main():
         raise SystemExit("build_graphics leaves out the task and mesh stages of native mesh programs too")
     if "dynamic_state(cmd, s, at, topo, d.mesh && !p.fallback);" not in draw:
         raise SystemExit("a fallback draw does not use the mesh program's topology")
-    if "if (p.fallback) topo = p.fallback_topology;" not in draw:
+    if "return p.fallback ? p.fallback_topology : drawn;" not in draw or "topo = pipeline_topology(p, topo);" not in draw:
         raise SystemExit("the fallback's points, lines or triangles are not used")
     runtime_mesh = block(mesh_shader, "const Program* mesh_program_locked(")
     if "p->fallback != fallback || p->mesh == fallback" not in runtime_mesh:
@@ -211,7 +211,7 @@ def main():
     if "bool fallback_pipelines_ready(Program& p) {" not in draw:
         raise SystemExit("the fallback's compute pipelines are compiled in the draw, not on a worker (AMD: seconds each)")
     ready = block(draw, "bool fallback_pipelines_ready(Program& p) {")
-    if "compare_exchange_strong(none, 1)" not in ready or "jobs_push(std::move(build), true)" not in ready or \
+    if "compare_exchange_strong(none, 1)" not in ready or "jobs_push(std::move(build), true, nullptr, failed)" not in ready or \
             "fallback_compute_pipelines(*job);" not in ready:
         raise SystemExit("the fallback's compute pipelines are compiled in the draw, not on a worker (AMD: seconds each)")
     record = block(draw, "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {")

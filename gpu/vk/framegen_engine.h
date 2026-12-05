@@ -7,8 +7,8 @@
 //   2. AMD FSR 3.1 frame generation through AMD's own FidelityFX library (vk_ffx_fg.h) at 2x, when the library is beside the game and
 //      loads, the device has the queues its swapchain needs, and it has not failed in this run (it runs on any GPU, but Auto takes it
 //      on an AMD GPU only: elsewhere it is the engine row AMD or RX_VK_FRAMEGEN_VENDOR=amd, until proven there);
-//   3. Triforce's own: AMD FSR 3.1's interpolation as Triforce's own passes (vk_fsr3fi.h) at 2x, the optical-flow interpolation of
-//      vk_framegen.cpp otherwise (Auto, 3x and up, and any frame the passes above cannot take).
+//   3. Triforce's own: AMD FSR 3.1's interpolation as Triforce's own passes (vk_fsr3fi.h) where the Frame generation by row asks for
+//      it (Auto and 2x to 8x since Triforce 0.8: framegen_rows.h BY_FSR3), the optical-flow interpolation of vk_framegen.cpp otherwise.
 // `nvidia` makes DLSS-G the only engine (none at all where it cannot run); `amd` takes the library where it can run and Triforce's
 // own where it cannot; `triforce` is the third alone.
 #pragma once
@@ -77,7 +77,7 @@ struct Facts {
     bool dlssg_usable = false;   ///< ngxfg::wanted_for(framegen): it can run and makes this multiplier, in SDR
     bool amd_usable = false;     ///< the library is loaded, the device has the swapchain's queues, and it has not failed in this run
     bool amd_gpu = false;        ///< the GPU is AMD's: Auto takes the library only there (elsewhere it runs when chosen: the row AMD or RX_VK_FRAMEGEN_VENDOR=amd)
-    bool fsr3fi_usable = false;  ///< Triforce's own passes of FSR 3.1 can make the frame at this row
+    bool fsr3fi_usable = false;  ///< Triforce's own passes of FSR 3.1 make the frames at this row (Frame generation by: AMD FSR 3.1)
 };
 
 struct Choice {
@@ -100,7 +100,7 @@ inline const char* name(Engine e) {
 inline bool amd_multiplier(int framegen) { return framegen == 2; }
 
 inline Choice triforce_own(const Facts& f, const char* why) {
-    if (f.framegen == 2 && f.fsr3fi_usable) return {Engine::Fsr3fi, why};
+    if (f.fsr3fi_usable) return {Engine::Fsr3fi, why};
     return {Engine::Flow, why};
 }
 

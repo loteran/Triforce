@@ -176,3 +176,79 @@ body.kb .cp-sv.held.kf { outline: 4px double var(--gold-hi) !important; box-shad
 .cp-foot { display: flex; justify-content: space-between; align-items: baseline; margin-top: 20px; font-size: 14px; }
 .cp-foot em { font-family: 'Cormorant Garamond', Georgia, serif; font-style: italic; font-weight: 600; font-size: 17px; color: var(--gold-hi); }
 .cp-foot .lnk { font-weight: 600; color: var(--gold); cursor: pointer; }
+
+/* ((Triforce, 11-25) Evil HD on the home screen: under the save's picture, in its frame's lines; the switch lit in the theme's
+   own colour when on (the gold variables follow the colour chosen in Settings) */
+.evilhd { position: absolute; left: 672px; top: 470px; width: 544px; height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 0 22px 0 24px; box-sizing: border-box; cursor: pointer;
+  background: linear-gradient(90deg, rgba(10, 9, 8, .78), rgba(10, 9, 8, .52)); border: 1px solid rgba(var(--gold-rgb), .38); transition: border-color .2s, box-shadow .2s; }
+.evilhd::before { content: ''; position: absolute; inset: 4px; border: 1px solid rgba(var(--gold-rgb), .14); pointer-events: none; }
+.evilhd:hover, .evilhd.kf { border-color: rgba(var(--gold-rgb), .7); }
+.evilhd .eh-txt { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.evilhd .eh-txt b { font-family: 'Cormorant Garamond', Georgia, serif; font-style: italic; font-weight: 700; font-size: 25px; line-height: 1; color: var(--text); letter-spacing: .01em; transition: color .2s, text-shadow .2s; }
+.evilhd .eh-txt span { font-size: 13px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.evilhd .eh-sw { position: relative; flex: none; width: 64px; height: 30px; border-radius: 15px; background: rgba(10, 9, 8, .85); border: 1px solid rgba(var(--gold-rgb), .5); transition: background .2s, box-shadow .2s; }
+.evilhd .eh-sw i { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: var(--text3); transition: left .2s, background .2s; }
+.evilhd.on { border-color: rgba(var(--gold-rgb), .7); box-shadow: 0 0 28px rgba(var(--gold-glow-rgb), .18); }
+.evilhd.on .eh-txt b { color: var(--gold-hi); text-shadow: 0 0 18px rgba(var(--gold-glow-rgb), .55); }
+.evilhd.on .eh-sw { background: linear-gradient(180deg, rgb(var(--gold-hi-rgb)), rgb(var(--gold-low-rgb))); box-shadow: 0 0 16px rgba(var(--gold-glow-rgb), .5); border-color: rgba(var(--gold-hi-rgb), .9); }
+.evilhd.on .eh-sw i { left: 37px; background: var(--ink); }
+.evilhd.off { cursor: default; opacity: .6; }
+#s-home.nopic .evilhd { top: 118px; }
+/* ((Triforce, 11-25) the Remastered textures row under the switch: Evil HD's texture pack, its download and progress) */
+.ehpack { position: absolute; left: 672px; top: 544px; width: 544px; height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 12px 0 24px; box-sizing: border-box;
+  background: rgba(10, 9, 8, .55); border: 1px solid rgba(var(--gold-rgb), .22); }
+.ehpack .ehp-txt { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.ehpack .ehp-txt b { font-family: 'Cormorant Garamond', Georgia, serif; font-style: italic; font-weight: 700; font-size: 18px; color: var(--text); white-space: nowrap; }
+.ehpack .ehp-txt span { font-size: 12.5px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ehpack .ehp-btn { flex: none; height: 28px; padding: 0 16px; font: 600 13px Commissioner, sans-serif; letter-spacing: .04em; color: var(--gold-hi); background: transparent;
+  border: 1px solid rgba(var(--gold-rgb), .55); cursor: pointer; transition: background .2s, color .2s; }
+.ehpack .ehp-btn:hover, .ehpack .ehp-btn.kf { background: rgba(var(--gold-rgb), .16); }
+.ehpack.have .ehp-txt b { color: var(--gold-hi); }
+.ehpack .ehp-bar { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: transparent; }
+.ehpack .ehp-bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, rgb(var(--gold-low-rgb)), rgb(var(--gold-hi-rgb))); box-shadow: 0 0 10px rgba(var(--gold-glow-rgb), .6); transition: width .4s; }
+#s-home.nopic .ehpack { top: 192px; }
+@media (prefers-reduced-motion: reduce) { .evilhd, .evilhd * { transition: none !important; } }
+
+/* ((Triforce, 11-25) the Randomizer page (rando.js): the settings list on the left, the seed card on the right, the focused row's tip under the list */
+#s-rando .settabs { flex-wrap: wrap; width: 800px; row-gap: 8px; }
+#s-rando .rset { top: 246px !important; max-height: 520px !important; overflow-y: auto; padding-right: 12px; }
+/* the right column: the seed card, then the focused setting's whole description under it (scrolling when long) */
+.rside { position: absolute; right: 64px; top: 246px; bottom: 24px; width: 330px; display: flex; flex-direction: column; gap: 16px; }
+/* (relative, not static: the box's inner line (.fbox::before) is drawn inside the card, not around the whole column) */
+.rside .rcard { position: relative; top: auto; right: auto; flex: 0 0 auto; }
+.rcard h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rcard .rseedt { color: var(--gold-hi); }
+.rcard .rsmall { margin: 14px 0 0; font-size: 12.5px; color: var(--text3); }
+.rcard .rline { margin: 10px 0 14px; font-size: 13px; color: var(--text2); min-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rbar { height: 6px; background: rgba(255, 255, 255, .06); outline: 1px solid rgba(var(--gold-rgb), .25); overflow: hidden; }
+.rbar i { display: block; height: 100%; background: var(--gold); transition: width .3s; }
+.rbar.busy i { width: 30%; animation: rbarrun 1.2s ease-in-out infinite; }
+@keyframes rbarrun { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+/* (the box stays put; its text scrolls inside it, the box's inner line with the box) */
+.rtip { flex: 0 1 auto; min-height: 0; overflow: hidden; font-size: 13.5px; line-height: 1.5; color: var(--text2); display: none; }
+.rtip.on { display: flex; flex-direction: column; }
+.rtip .rtipin { overflow-y: auto; min-height: 0; padding: 16px 20px; }
+.rtip b { display: block; font-size: 15px; color: var(--text); margin-bottom: 6px; }
+.rtip p { margin: 0; white-space: pre-line; }
+.rtipin::-webkit-scrollbar { width: 6px; } .rtipin::-webkit-scrollbar-thumb { background: rgba(var(--gold-rgb), .35); }
+/* the randomizer's pickers: each option's description whole, wrapped; the list scrolls when long */
+.sheet:has(.ropts) { width: 720px; }
+.rintro { margin-top: 8px; font-size: 14px; line-height: 1.5; color: var(--text2); max-height: 140px; overflow-y: auto; padding-right: 8px; white-space: pre-line; }
+.ropts { margin-top: 16px; max-height: 400px; overflow-y: auto; padding-right: 8px; }
+.ropts .opt:first-of-type { margin-top: 0; }
+.ropt { align-items: start; }
+.ropt > div { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
+.ropt .rdesc { display: block; margin-top: 4px; font-size: 13.5px; line-height: 1.45; color: var(--text2); white-space: pre-line; }
+.ropt em { font-style: normal; font-size: 12px; font-weight: 600; color: #ff8a92; margin-left: 10px; }
+.ropt.dim b { opacity: .7; }
+.ropts::-webkit-scrollbar, .rintro::-webkit-scrollbar { width: 6px; } .ropts::-webkit-scrollbar-thumb, .rintro::-webkit-scrollbar-thumb { background: rgba(var(--gold-rgb), .35); }
+.rnote { margin-top: 14px !important; }
+.rseeds .mod { grid-template-columns: 22px 1fr auto !important; }
+.rseeds .rmi { width: 12px; height: 12px; transform: rotate(45deg); outline: 1px solid rgba(var(--gold-rgb), .5); background: transparent; margin-left: 4px; }
+.rseeds .rmi.on { background: var(--emerald, #5fd38a); outline-color: transparent; }
+.rin { position: static !important; width: 100% !important; margin-top: 16px; }
+.rsacts { flex-wrap: wrap; row-gap: 12px; }
+.rcard .rproblem { margin: 0 0 14px; font-size: 13px; line-height: 1.45; color: #ff8a92; max-height: 112px; overflow: auto; }
+.rseeds .rsn { min-width: 0; } .rseeds .rsn b, .rseeds .rsn span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet h3 .mcount { font-family: inherit; font-size: 15px; font-weight: 600; color: var(--text3); }
+.rbad { color: #ff8a92 !important; }

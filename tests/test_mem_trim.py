@@ -39,7 +39,11 @@ def main():
     need("r.streams[r.si].buffer" in nxt and "r.before += r.used" in nxt, "a stream move does not switch the buffer")
     begin = block(draw, "void draw_begin_recording(")
     need("r.si = 0" in begin and "r.used = 0, r.before = 0" in begin, "a recording begins in a stream that is not its first")
-    need(begin.index("r.streams.resize(1)") < begin.index("r.si = 0"), "the streams given back are used after")
+    # ((11-21, REPLAY-04) the slot's reset, the streams' give-back in it, is a function of its own, made before the stream
+    # in use is chosen)
+    reset = block(draw, "void slot_reset_locked(")
+    need("r.streams.resize(1)" in reset and begin.index("slot_reset_locked(r);") < begin.index("r.si = 0"),
+         "the streams given back are used after")
 
     tex = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
     astc = block(tex, "bool upload_astc_gpu(")
@@ -48,6 +52,9 @@ def main():
          "an ASTC upload does not check scratch allocation with its resize mode")
     need("if (!bc_scratch_layout(cmd, dst->bc_resized)) return false;" in copy,
          "a BC3 copy does not check scratch allocation with its destination resize mode")
+    guard = "if (!dst->bc_resized && (((w & 3) && dx + w != ow) || ((h & 3) && dy + h != oh))) return false;"
+    need(guard in copy and copy.index(guard) < copy.index("bc_scratch_layout("),
+         "a BC3 copy region that is not whole blocks and does not reach the level's edge is copied in")
     need("bc_have = false" in block(tex, "void bc_scratch_idle("), "the scratch given back is still taken for made")
     need("dead.push_back" in block(tex, "void bc_scratch_idle("), "the scratch is freed with no wait for the GPU")
     need("total_bytes -= std::min(total_bytes, tex.bytes + tex.pad)" in tex, "a texture leaves the budget by its texels only")

@@ -52,8 +52,12 @@ FIXTURE = r'''#define _CRT_SECURE_NO_WARNINGS
 #include <stdlib.h>
 #include <string.h>
 #include "step_steady.h"
+#include "movie_pace.h"   /* ((Triforce, 11-22, PRESENT-30) realtime_step goes by pace_fps: the cap here, no movie plays) */
+#include "n64_pace.h"     /* ((Triforce, N64 Classic) and no rate of N64 Classic's: n64_rate stays 0 */
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
 static int64_t pace_period_ns;   /* (the period the presents are paced by: hos_vi_native_presented) */
+static int movie_raise;          /* (nn_vi.c's, set once a present by movie_pace_decide: tests/test_movie_pace.py) */
+static int n64_rate;             /* ((Triforce, N64 Classic) nn_vi.c's, set beside it: tests/test_n64_pace.py) */
 static uint8_t guest[0x4000];
 #define GP(a) ((void *)(guest + (a)))
 #define MOD 0x1000u
@@ -61,6 +65,15 @@ static void hos_log(const char *fmt, ...) { (void)fmt; }
 int rx_option(int id, int otherwise) { (void)id; return otherwise; }
 int hos_ini_option(const char *key, int otherwise) { (void)key; return otherwise; }
 enum { HOS_OPT_DISPLAY_CAP = 60 };   /* (gpu/vk/vk_api.h: Monitor's rate, tests/test_fps_cap_monitor.py) */
+enum { HOS_OPT_FPS_CAP_ROW = 342 };   /* ((Triforce) gpu/vk/vk_api.h: the cap's row in play, host/nn_vi.c fps_row_asked) */
+static volatile int fps_row_asked = -100;
+enum { HOS_OPT_EVIL_HD = 420 };   /* ((Triforce) Evil HD's render distance: host/evil_hd.c, tests/test_evil_hd_foliage.py) */
+void hos_evil_hd_tick(int row) { (void)row; }
+/* ((Triforce, 11-26) the Render resolution as the menu applies it, each present: none answered here (host/res_follow.h) */
+enum { HOS_OPT_RES_HELD = 431 };
+#include "res_follow.h"
+int hos_rt_pool_pinned(void) { return 0; }
+void rx_option_set(int id, int value) { (void)id; (void)value; }
 static volatile long long presents;
 volatile uint64_t hos_gfx_module = MOD;
 volatile int hos_fixed_resolution, hos_dynres_runs;
@@ -68,6 +81,7 @@ volatile uint32_t hos_fixed_scale_bits;
 volatile float hos_text_scale;
 volatile uint64_t hos_step_probe, hos_res_module;
 volatile uint32_t hos_frame_seconds_bits;
+static volatile int step_pace;   /* (host/nn_vi.c's, which realtime_step notes its pace in: tests/test_frame_carry_cap60.py) */
 @HOST@
 static uint64_t a64_fpx_div32_div32(void *c, uint64_t a, uint64_t b) {
     float x, y; uint32_t w;
@@ -181,8 +195,8 @@ def main():
               "a second run left one divide's hook from the first")
 
     vi = (ROOT / "host" / "nn_vi.c").read_text(encoding="utf-8")
-    host = "\n".join(block(vi, m) for m in ("static float text_scale(", "static int fps_cap_of(", "static int fps_max(void) {", "static int realtime_rate(",
-                                                "static void realtime_step("))
+    host = "\n".join(block(vi, m) for m in ("static float text_scale(", "static int fps_cap_of(", "static int fps_max(void) {", "static int pace_fps(void) {",
+                                                "static int realtime_rate(", "static void realtime_step("))
     fixture = FIXTURE.replace("@HOST@", host).replace("@HOOK@", "\n".join(oot_patches.STEP_HOOK.split("\n")[:2]))
     with tempfile.TemporaryDirectory(prefix="cap-step-") as tmp:
         c = Path(tmp) / "fixture.c"

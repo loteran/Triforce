@@ -16,6 +16,15 @@ namespace mkwvk::framegen_rows {
 /// name FSR4 stays: it is the value's, saved in options files as 9)
 enum { OFF = 0, AUTO = 1, kMaxMult = 8, FSR4 = 9, kRowMax = FSR4 };
 
+/// ((Triforce) 11-24) opts.fg_by (saved as frame_generation_by), the Frame generation by row: who makes the renderer's own
+/// frames, at Auto and 2x to 8x. BY_OWN the renderer's own interpolation from the picture alone (the default, as before);
+/// BY_FSR3 AMD FSR 3.1's frame interpolation recorded as the renderer's own passes (vk_fsr3fi.h: the scene's depth and motion,
+/// what moves by itself in it, the HUD kept still), on any GPU that has what its passes need. Not AMD's library (the Frame
+/// generation row's AMD FSR, FSR4) nor NVIDIA DLSS (its own values on that row): those make their frames themselves
+enum { BY_OWN = 0, BY_FSR3 = 1, kByMax = BY_FSR3 };
+/// Whether the Frame generation by row applies to a Frame generation value: Auto and the multipliers, the renderer's own
+constexpr bool by_applies(int framegen) { return framegen >= AUTO && framegen <= kMaxMult; }
+
 /// ((Triforce, FG-9) RX_VK_FRAMEGEN_MULT=<0..9>, over the options file for a lab run: the row's whole range, 9 AMD's frame
 /// generation among it (it ran 2 to 8 alone before, and a 9 became the renderer's own 8x). Not a number: 2, as before
 inline int env_row(const char* e) {
@@ -230,6 +239,26 @@ template <class Ops> void teardown(Ops& ops, bool exiting) {
     ops.wait_gpu();
     ops.destroy_context();
     ops.destroy_images();
+}
+
+// ---- (Triforce, 11-20) What a present writes into a set of frames: never past the frames the set was made with ----
+// The owner's "upscaling crash": 0xc0000005 reading 0x590 in NVIDIA's driver, inside a vkCmdCopyImage the recorder thread
+// ran, in three runs of 11-20, each with frame interpolation on and the Frame generation row stepped up in the options
+// (Auto in the first, 3x at the next start, 5x at the one after). The sets' frames are made for the row's multiplier when
+// a present begins (vk_framegen.cpp ensure_size); the present then waits for the display thread to let a set go, and
+// while frames are made the display thread is the one that runs the menu (present_image, menu_tick), so a step of the row
+// lands in that wait. The multiplier read again after it was more than the frames made, and the game's frame was copied
+// into an image that was never made (VK_NULL_HANDLE). A step down only left frames unused. The row's new multiplier takes
+// effect at the next present, which makes the sets anew.
+/// The multiplier a present records with: the row's, and no more than the frames its sets were made with
+constexpr int set_multiplier(int row_multiplier, int made_with) {
+    const int most = made_with < 1 ? 1 : made_with;
+    return row_multiplier < 1 ? 1 : row_multiplier > most ? most : row_multiplier;
+}
+/// The game's own frame's place in a set, after `made` made ones: the set's last frame at most
+constexpr int game_slot(int made, int made_with) {
+    const int last = (made_with < 1 ? 1 : made_with) - 1;
+    return made < 0 ? 0 : made > last ? last : made;
 }
 
 } // namespace mkwvk::framegen_rows

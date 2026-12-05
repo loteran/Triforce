@@ -501,7 +501,10 @@ def check_source():
     vi = (ROOT / "host/nn_vi.c").read_text(encoding="utf-8")
     check('#include "pace_steady.h"' in vi, "host/nn_vi.c does not include host/pace_steady.h")
     steady = block(vi, "static int64_t steady_period(int64_t base, int64_t now) {")
-    check('getenv("HOS_FPS_STEADY")' in steady and 'hos_ini_option("steady_frame_rate", PACE_STEADY_OFF)' in steady,
+    # ((Triforce, 11-26) by steady_mode: HOS_FPS_STEADY, else the row as it is now each present, else the file's
+    mode = block(vi, "static int steady_mode(void) {")
+    check("const int want = steady_mode();" in steady and 'getenv("HOS_FPS_STEADY")' in mode and
+          'hos_ini_option("steady_frame_rate", PACE_STEADY_OFF)' in mode and "rx_option(HOS_OPT_STEADY_ROW, -1)" in mode,
           "steady_period does not read HOS_FPS_STEADY over the row's steady_frame_rate")
     check("if (mode == PACE_STEADY_OFF) return base;" in steady, "the row off does not leave the cap's period as before")
     check("pace_steady_measure(interval, own + held, other, &took, &need);" in steady and "pace_steady_feed(&steady, took, need, interval)" in steady,
@@ -523,7 +526,8 @@ def check_source():
     check("if (held) __atomic_store_n(&frame_handed, 1, __ATOMIC_RELAXED);" in block(vi, "static int pace_handed(void) {"),
           "a frame another limiter held is not noted")
     presented = block(vi, "void hos_vi_native_presented(void) {")
-    order = [presented.index(s) for s in ("const int64_t period = steady_period(1000000000LL / fps_max() * interval, now);",
+    # ((Triforce, 11-22, PRESENT-30) the base is the pace's period: the cap's, since a movie's raise is not made with this row on)
+    order = [presented.index(s) for s in ("const int64_t period = steady_period(1000000000LL / pace_fps() * interval, now);",
                                           "pace_period_ns = period;", "realtime_step(now);", "shown_at[n & 15] = last + period > now")]
     check(order == sorted(order), "the presents are not paced by the steady period, or the steady step does not see it")
     api = (ROOT / "gpu/vk/vk_api.h").read_text(encoding="utf-8")
@@ -535,7 +539,7 @@ def check_source():
     wanted = block(replay, "bool smooth_wanted() {")
     check("smooth_mine && !framegen_on() && !dlssg::active() && ((on && opts.pace != 0) || pace::steady_floor_ns() > 0)" in wanted,
           "the steady frame rate's hold is not for the game's own pictures alone, without frame generation")
-    sp = block(replay, "void smooth_present(std::unique_lock<std::mutex>& qk) {")
+    sp = block(replay, "void smooth_present(std::unique_lock<QueueMutex>& qk) {")
     check("present_smooth_paced_at(&smooth, now, paced)" in sp and "const int64_t paced = pace::steady_floor_ns();" in sp,
           "the present does not hold the pictures to the steady period")
     check(sp.index("smooth_wait_until(at);") < sp.index("if (paced) pace::steady_held(host->now_ns() - now);"),
@@ -547,15 +551,16 @@ def check_source():
           "a hold on the present thread is counted as the presenting thread's")
     menu = (ROOT / "gpu/vk/vk_menu.cpp").read_text(encoding="utf-8")
     # ((Triforce, options_version 7) Steady frame rate is the Frame pacing row's two Steady values (merged_rows.h); its value keeps
-    # its key, steady_frame_rate, in a row no tab shows, and the Frame pacing row takes the restart for it)
+    # its key, steady_frame_rate, in a row no tab shows. ((11-26) It changes at once now: the host reads it each present)
     row = re.search(r'\{TAB_HIDDEN, "Steady frame rate", &opts\.steady_fps, 0, 2, 1, tx_steady_fps, nullptr\},', menu)
     check(row is not None, "the Steady frame rate's value is not kept under its key, 0 to 2")
-    pacing = re.search(r'\{TAB_GRAPHICS, "Frame pacing", &merged\.pacing, 0, 3, 1, tx_pacing,(.*?)\n     hn_pacing, true\},', menu, re.S)
-    check(pacing is not None, "the Graphics tab has no Frame pacing row of four values taking a restart")
+    pacing = re.search(r'\{TAB_GRAPHICS, "Frame pacing", &merged\.pacing, 0, 3, 1, tx_pacing,(.*?)\n     hn_pacing\},', menu, re.S)
+    check(pacing is not None, "the Graphics tab has no Frame pacing row of four values, changed at once")
     check(menu.index('"Frame rate cap", &opts.fps_cap') < menu.index('"Frame pacing", &merged.pacing'),
           "the Frame pacing row is not in the Frame rate cap's group")
-    check("if (r.value == &merged.pacing) return opts.steady_fps;" in block(menu, "int restart_value_of(const Row& r) {"),
-          "the Frame pacing row asks for a restart for more than its Steady values")
+    check("merged.pacing" not in block(menu, "int restart_value_of(const Row& r) {") and
+          "if (id == HOS_OPT_STEADY_ROW) return menu_steady_row();" in replay,
+          "the Frame pacing row still asks for a restart, or the host is not told its Steady")
     check('return v == 1 ? "Any rate" : v == 2 ? "Refresh steps" : "Off";' in block(menu, "const char* tx_steady_fps(int v) {"),
           "the row's values are not Off, Any rate, Refresh steps")
     check("opts.steady_fps" not in block(menu, "const char* ini_key(const Row& r) {"), "the row's key is not its name's, steady_frame_rate")

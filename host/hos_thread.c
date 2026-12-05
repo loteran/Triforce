@@ -6,10 +6,17 @@
    +0x1F8, so lifted SDK code that reads it inline finds the same thread the HLE knows. */
 #include "hos.h"
 #include "hos_x3d.h"
+#include "hos_l3_home.h"   /* ((Triforce, 11-23) one L3 for the main thread, the presenting thread and the replay's core) */
+#include "hos_sim_cpu.h"   /* ((Triforce, 11-22, OS-49) HOS_SIM_CPU, a lab switch: fewer of the PC's cores */
 #include "pace_wait.h"   /* ((Triforce) hos_sleep_until_ns: the frame wait to its time) */
+#include "short_sleep.h" /* ((Triforce, 11-21) how sleeps under a millisecond wait, by the PC's processors) */
+#include "log_redact.h"  /* ((Triforce) 11-24: the log's lines without the player's home folder and user name) */
+#include "hos_crash_record.h"     /* ((Triforce) the local crash record: host/hos_crash_record.c */
+#include "hos_report_prefixes.h"  /* (the renderer's fatal lines it is written for) */
 #include <stdio.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
+#include <xmmintrin.h>   /* ((Triforce) _mm_getcsr / _mm_setcsr: hos_fpcr_sync) */
 #include <windows.h>
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   /* (older Windows SDKs lack it: Windows 10 1803 and later take it) */
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -29,17 +36,22 @@ struct HosThread {
     uint64_t core_mask;
     uint64_t tls_slots[HOS_TLS_SLOTS];
     char name[48];
+    int serial;   /* ((Triforce, OS-33) a thread the frame waits on, by its name: short_sleep.h short_sleep_serial_name) */
     HANDLE handle;
     int started;
     int bg_kind; int64_t bg_since;   /* (HOS_BG_THROTTLE: bg_throttle) */
     /* the kernel side (hos_svc.c): this thread's Horizon handle and the event it blocks on */
     uint32_t kernel_handle;
     HANDLE wake;
-    /* virtual cores (HOS_VCORES): the core held + 1 (0: none), the last one, a better waiter's request, queued; (Triforce)
+    /* virtual cores (HOS_VCORES): the core held + 1 (0: none), the last one, a better waiter's request, queued, and
+       whether it has run without one since an escape (vc_acquire; until its next block, hos_vcore_away, or the next
+       hos_vcore_back); (Triforce)
        when a release granted it the core it waits for (vc_grant), until it runs (the vcores: line's grant to run) */
-    int vc_held, vc_last, vc_queued;
+    int vc_held, vc_last, vc_queued, vc_escaped;
     volatile int vc_kick;
     int64_t vc_since, vc_grant_at;
+    /* (HOS_CORE_COUNT, TICK-062 A10) calls that ask for the core number (HLE, svc 0x10), waits for a virtual core and their time */
+    int64_t cc_hle, cc_svc, cc_vcw, cc_vcw_ns;
     CONDITION_VARIABLE vc_cv;
     /* (hookshot) fibers: the context running now (NULL: ctx, the thread's own), the thread's host fiber once it
        switched to a guest fiber */
@@ -49,6 +61,7 @@ struct HosThread {
 
 /* The SDK's own mutexes (InternalCriticalSection) tag a lock word with the owner's handle, read from
    ThreadType+0x1B0 through TLR+0x1F8 (sdk+0x13186c). Every thread gets a unique handle there. */
+static void thread_gen_bump(void);
 #define TT_HANDLE 0x1B0
 static volatile LONG next_handle = 0x10000;
 uint32_t hos_thread_handle(HosThread *t) { return t->kernel_handle; }
@@ -59,10 +72,13 @@ void hos_thread_adopt_guest(HosThread *t) {
     uint64_t tt = G64(t->tlr + 0x1F8);
     if (tt && tt != t->guest_tt) {
         t->guest_tt = tt;
+        thread_gen_bump();
         G32(tt + TT_HANDLE) = t->kernel_handle;
     }
 }
 int hos_thread_prio(HosThread *t) { return t->priority; }
+/* ((Triforce, 11-22, the performance audit's OS-33) set where the thread is named, read by its own short sleeps) */
+int hos_thread_serial(HosThread *t) { return __atomic_load_n(&t->serial, __ATOMIC_RELAXED); }
 
 int hos_trace;
 extern const uint64_t hos_thread_start_hook, hos_thread_exit_hook;   /* gen/hos_image.c */
@@ -136,7 +152,12 @@ int hos_thread_priority(HosThread *t, int set, int value) {
     return old;
 }
 
-#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* (Triforce, 11-22, the performance audit's THREAD-56, after Source A's) The log's writer thread on Linux too: it was
+   built for Windows only, so on Linux and the Steam Deck every hos_log wrote stderr in the thread that logged, a game
+   thread with its virtual core held (Source A saw a 717 ms frame: the audio thread waited 321 ms for a core whose
+   thread sat in such a write). Everything the writer calls is in the POSIX shim (host/posix/windows.h). Only the web
+   build has no writer. HOS_LOG_SYNC=1: each line written by the thread that logs it, as Linux did */
+#if !defined(__EMSCRIPTEN__)
 static SRWLOCK log_lock = SRWLOCK_INIT, log_write_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE log_cv = CONDITION_VARIABLE_INIT;
 static char *log_q[2048];
@@ -271,6 +292,10 @@ static int log_queue(const char *line) {
             if (on && !CreateThread(NULL, 0, log_main, NULL, 0, NULL)) on = 0;
             if (on) log_prev_filter = SetUnhandledExceptionFilter(log_crash_filter);
             if (on) atexit(log_flush);
+#ifndef _WIN32
+            /* ((Triforce, 11-22) THREAD-56: the shim's ExitProcess is quick_exit, which runs these and not atexit's) */
+            if (on) at_quick_exit(log_flush);
+#endif
             log_async = on;
         }
         ReleaseSRWLockExclusive(&log_lock);
@@ -298,16 +323,60 @@ static void log_flush(void) {}
 
 void hos_log_flush(void) { log_flush(); }
 
-void hos_log(const char *fmt, ...) {
+/* (Triforce) A line's level as the log writes it: none for info, so the lines most of the log is stay as they were; "[trace] "
+   (and error, warn, debug) after the thread's tag for the rest, where a log viewer reads it to show info and above unless asked
+   for more */
+static const char *log_level_tag(int level) {
+    switch (level) {
+    case HOS_LOG_ERROR: return "[error] ";
+    case HOS_LOG_WARN: return "[warn] ";
+    case HOS_LOG_DEBUG: return "[debug] ";
+    case HOS_LOG_TRACE: return "[trace] ";
+    default: return "";
+    }
+}
+
+static void hos_vlog(int level, const char *fmt, va_list ap) {
     char buf[1024], line[1100];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    snprintf(line, sizeof line, "[hos %s] %s\n", cur ? cur->name : "host", buf);
+    /* ((Triforce) the renderer's device lost and FATAL lines (host/hos_report_prefixes.h): the local crash record first
+       (host/hos_crash_record.c: the first one of a run only), then the line as before */
+    if (!strncmp(buf, HOS_REPORT_DEVICE_LOST_PREFIX, sizeof HOS_REPORT_DEVICE_LOST_PREFIX - 1))
+        hos_crash_record_fatal(NULL, "device lost");
+    else if (!strncmp(buf, HOS_REPORT_FATAL_PREFIX, sizeof HOS_REPORT_FATAL_PREFIX - 1))
+        hos_crash_record_fatal(NULL, strstr(buf, "VK_ERROR_DEVICE_LOST") ? "device lost" : "Vulkan fatal");
+    /* ((Triforce) 11-24: the line without the player's home folder and user name, as it is written: players pass the log
+       around (host/log_redact.h; HOS_LOG_REDACT=0: as it is). Redacted straight into the line, after the thread's name: no
+       buffer more on a stack a crash report may have little of */
+    int at = snprintf(line, sizeof line, "[hos %s] %s", cur ? cur->name : "host", log_level_tag(level));
+    if (at < 0) at = 0;
+    if (at > (int)sizeof line - 2) at = (int)sizeof line - 2;
+    at += (int)hos_log_redact(line + at, sizeof line - (size_t)at - 1, buf);
+    line[at] = '\n', line[at + 1] = 0;
+    {   /* (Triforce) HOS_CONTROL: log lines for the control bridge's subscribers (host/control.c); nothing without it */
+        extern volatile int hos_control_on;
+        if (hos_control_on) {
+            void hos_control_log(const char *line);
+            hos_control_log(line);
+        }
+    }
     if (log_queue(line)) return;
     fputs(line, stderr);
     fflush(stderr);
+}
+
+void hos_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    hos_vlog(HOS_LOG_INFO, fmt, ap);
+    va_end(ap);
+}
+
+void hos_log_at(int level, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    hos_vlog(level, fmt, ap);
+    va_end(ap);
 }
 
 /* (Triforce, after NX2navi) 32 KiB of the calling thread's or fiber's stack kept back for its own stack overflow. Windows
@@ -354,7 +423,13 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
     void hos_crash_threads_begin(void), hos_crash_threads_end(void);
     hos_crash_threads_begin();
     if (!c) c = hos_ctx();
+    hos_crash_record_fatal(c ? c->x : NULL, "hos_fatal");   /* ((Triforce) the local crash record first: host/hos_crash_record.c */
     log_flush();
+    {   /* ((Triforce) 11-24: as hos_log's lines, without the home folder and the user's name) */
+        static char clean[1024];   /* (one fatal error reports: hos_ending_enter) */
+        hos_log_redact(clean, sizeof clean, buf);
+        memcpy(buf, clean, sizeof buf);
+    }
     fprintf(stderr, "[hos %s] FATAL: %s", cur ? cur->name : "host", buf);
     if (c) fprintf(stderr, " (lr %#llx sp %#llx)", (unsigned long long)c->x[30], (unsigned long long)c->x[31]);
     fprintf(stderr, "\n");
@@ -398,6 +473,7 @@ static void setup_guest(HosThread *t) {
 static void track(HosThread *t) {
     AcquireSRWLockExclusive(&threads_lock);
     if (nthreads < 1024) threads[nthreads++] = t;
+    thread_gen_bump();
     ReleaseSRWLockExclusive(&threads_lock);
 }
 
@@ -475,20 +551,48 @@ HosThread *hos_thread_by_handle(uint32_t h) {
 }
 
 /* Block on the thread's wake event (the kernel layer's lock must not be held). */
+/* ((Triforce) HOS_CHAIN: the kernel's waits, svc mutexes, condition variables and the address arbiter, end in a wake of the
+   thread itself: one key per thread, bit 62: never a guest address) */
+static uint64_t wake_chain_key(HosThread *t) { return 1ULL << 62 | (uint64_t)(uintptr_t)t; }
 void hos_thread_wait(HosThread *t, int64_t timeout_ns, int *timed_out) {
     DWORD ms = timeout_ns < 0 ? INFINITE : (DWORD)((timeout_ns + 999999) / 1000000);
+    HOS_CHAIN(HOS_CHAIN_WAIT, wake_chain_key(t));
     const int away = hos_vcore_away();
     *timed_out = WaitForSingleObject(t->wake, ms) == WAIT_TIMEOUT;
     if (away) hos_vcore_back();
+    HOS_CHAIN(HOS_CHAIN_WOKE, wake_chain_key(t));
 }
-void hos_thread_wake(HosThread *t) { SetEvent(t->wake); }
+void hos_thread_wake(HosThread *t) {
+    HOS_CHAIN(HOS_CHAIN_SIGNAL, wake_chain_key(t));
+    SetEvent(t->wake);
+}
 
-HosThread *hos_thread_of(uint64_t guest_tt) {
+/* TICK-062 B2: hos_thread_of is a linear scan of every thread under a shared lock. HOS_THREAD_OF_CACHE=1: each thread keeps
+   a few (ThreadType, thread) pairs, valid while thread_gen has not changed. thread_gen is bumped by everything that can
+   change what the scan returns: a thread added (track) or removed (hos_thread_destroy), or a guest_tt rewritten (adopt).
+   A reader takes the generation BEFORE the scan and stores the pair under it: a change during the scan leaves the pair
+   stale at once, never served. The answer is then the scan's own (the first matching thread in the table), and a cached
+   pointer to a destroyed thread cannot be served (destroy bumps the generation before the free). */
+static volatile LONG thread_gen;
+static void thread_gen_bump(void) { InterlockedIncrement(&thread_gen); }
+static HosThread *thread_of_scan(uint64_t guest_tt) {
     HosThread *r = NULL;
     AcquireSRWLockShared(&threads_lock);
     for (int i = 0; i < nthreads; i++)
         if (threads[i]->guest_tt == guest_tt) { r = threads[i]; break; }
     ReleaseSRWLockShared(&threads_lock);
+    return r;
+}
+HosThread *hos_thread_of(uint64_t guest_tt) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("HOS_THREAD_OF_CACHE") && atoi(getenv("HOS_THREAD_OF_CACHE")) == 0);   /* ((Triforce) on by default since 11-21, lab +5.8%; =0: off */
+    if (!on) return thread_of_scan(guest_tt);
+    static _Thread_local struct { uint64_t tt; HosThread *t; LONG gen; } cache[8];
+    const unsigned i = (unsigned)((guest_tt >> 4) * 0x9E3779B1u >> 7) & 7;
+    const LONG g = *(volatile LONG *)&thread_gen;
+    if (cache[i].tt == guest_tt && cache[i].gen == g && cache[i].t) return cache[i].t;
+    HosThread *r = thread_of_scan(guest_tt);
+    cache[i].tt = guest_tt, cache[i].t = r, cache[i].gen = g;
     return r;
 }
 
@@ -502,6 +606,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     t->ideal_core = 0;
     t->started = 1;
     snprintf(t->name, sizeof t->name, "MainThread");
+    __atomic_store_n(&t->serial, short_sleep_serial_name(t->name), __ATOMIC_RELAXED);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);   /* a real handle, for the profiler */
     SetThreadDescription(GetCurrentThread(), L"MainThread");   /* (HOS_SAMPLE finds threads by it) */
@@ -511,7 +616,44 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     cur = t;
     track(t);
     hos_vcore_back();   /* (virtual cores: before any guest code) */
+    hos_fpcr_start(&t->ctx);
     return &t->ctx;
+}
+
+/* (Triforce, 11-26: ProjectReLink's, pixl27) The host's MXCSR follows the guest's FPCR.FZ: results flushed to zero (FTZ) and
+   subnormal operands read as zeros (DAZ), which is what Arm's flush-to-zero mode does. With the lift option A64_NATIVE_FP
+   (nx2/nativefp.py) the hot functions' floating point runs on the host's own instructions, and those flush as the guest
+   expects only with both bits set; the exact helpers keep their values under them (with FZ they flush what they compute
+   themselves). Such a lift's constructor calls hos_fpcr_follow() before main, and its code calls hos_fpcr_sync() after every
+   MSR FPCR; the host syncs again at a thread's and a fiber's start (MXCSR is a thread's, and a fiber's with
+   FIBER_FLAG_FLOAT_SWITCH). A lift without the option never asks: MXCSR is left alone, as before. HOS_FPCR_SYNC=0: left
+   alone in any build (then a native lift's FZ is the host's default, no flush: a measurement switch only). */
+static volatile LONG fpcr_follow;
+static int fpcr_sync_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_FPCR_SYNC");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+static void fpcr_apply(const Ctx *c) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const unsigned want = ((uint32_t)c->fpcr & (1u << 24)) ? 0x8040u : 0u;
+    const unsigned now = _mm_getcsr();
+    if ((now & 0x8040u) != want) _mm_setcsr((now & ~0x8040u) | want);
+#else
+    (void)c;
+#endif
+}
+void hos_fpcr_follow(void) {
+    if (fpcr_sync_on()) InterlockedExchange(&fpcr_follow, 1);
+}
+void hos_fpcr_sync(Ctx *c) {
+    if (fpcr_follow) fpcr_apply(c);
+}
+void hos_fpcr_start(const Ctx *c) {
+    if (fpcr_follow) fpcr_apply(c);
 }
 
 static DWORD WINAPI thread_main(void *p) {
@@ -519,6 +661,7 @@ static DWORD WINAPI thread_main(void *p) {
     hos_stack_guarantee();
     cur = t;
     Ctx *c = &t->ctx;
+    hos_fpcr_start(c);
     c->x[0] = t->arg;
     c->x[30] = 0;
     c->x[31] = (t->stack + t->stack_size) & ~15ULL;
@@ -604,6 +747,7 @@ void hos_thread_destroy(HosThread *t) {
     AcquireSRWLockExclusive(&threads_lock);
     for (int i = 0; i < nthreads; i++)
         if (threads[i] == t) { threads[i] = threads[--nthreads]; break; }
+    thread_gen_bump();
     ReleaseSRWLockExclusive(&threads_lock);
     if (t->handle) CloseHandle(t->handle);
     if (t->wake) CloseHandle(t->wake);
@@ -612,6 +756,7 @@ void hos_thread_destroy(HosThread *t) {
 
 void hos_thread_set_name(HosThread *t, const char *name) {
     snprintf(t->name, sizeof t->name, "%s", name);
+    __atomic_store_n(&t->serial, short_sleep_serial_name(t->name), __ATOMIC_RELAXED);
     if (t->handle) {
         wchar_t w[48];
         MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);
@@ -673,6 +818,21 @@ static uint64_t pick_reserved_core(const uint64_t *masks, const unsigned char *c
     if (logical < 8 || fast < 4) return 0;
     return last;
 }
+/* (Triforce) The logical processors this process may run on (its affinity mask: `start /affinity`, a launcher's, Process
+   Lasso's), for the kept core's choice; every one when the mask cannot be read (Windows gives 0 for a process with threads
+   in more than one processor group). A core as a candidate for the kept core: its mask when all its logical processors
+   are among those, else 0, which pick_reserved_core takes for no core and does not count. A core outside the process's
+   mask is no place for the replay: Windows refuses the thread's pin there and the thread then runs beside the game's,
+   while the choice below returned before hos_reserved_cpus' own look at the mask (its fallback's): under 0x0FFF of 16
+   the last core of all, 0xC000, was kept. tests/test_reserved_core_mask.py */
+static uint64_t reserved_candidate(uint64_t core, uint64_t allowed) { return core & ~allowed ? 0 : core; }
+#if defined(_WIN32)
+static uint64_t process_cpus(void) {
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) return ~0ull;
+    return (uint64_t)proc;
+}
+#endif
 /* (Triforce, after NX2navi's cache placement) The die with the largest L3 cache, on a processor whose L3 caches differ: a
    two-die X3D part, 3D V-Cache on one die (host/hos_x3d.h has the rule and where nothing is done). The game's threads
    are kept on it (hos_thread_pin), and the core kept for the replay is its last one (last_fastest_core), not the
@@ -680,10 +840,13 @@ static uint64_t pick_reserved_core(const uint64_t *masks, const unsigned char *c
    finds such a die; everywhere else 0, and nothing changes. HOS_X3D=0: off there too. Other threads of the process (the
    driver's, the shader workers) stay where Windows puts them. Windows only: Linux as before.
    NX2navi keeps the whole process on the die and reserves no core there; here the replay's core stays, on the die, as
-   the replay is pinned to it by default (gpu/vk/vk_replay.cpp ReplayPin). HOS_RESERVE_CORE=0 keeps none, as ever */
+   the replay is pinned to it by default (gpu/vk/vk_replay.cpp ReplayPin). HOS_RESERVE_CORE=0 keeps none, as ever.
+   (Triforce, 11-22, the performance audit's THREAD-49, after Source A's) That holds where the die's cores have two
+   logical processors each. With SMT off no core of the die is kept unless HOS_RESERVE_CORE=1 asks for one or the replay
+   has a thread of its own (RX_VK_ASYNC=1): hos_x3d.h hos_x3d_keep_replay_core has the rule and Source A's numbers */
 #if defined(_WIN32)
 /* (hos_x3d_pick over what Windows lists for the calling thread's processor group) */
-static uint64_t x3d_detect(HosX3d *out) {
+static uint64_t x3d_detect(HosX3d *out, HosL3Home *home) {
     static HosCache caches[1024];
     static uint64_t cores[256];
     int ncaches = 0, ncores = 0;
@@ -718,9 +881,11 @@ static uint64_t x3d_detect(HosX3d *out) {
         }
         free(buf);
     }
+    hos_l3_home_pick(caches, ncaches, cores, ncores, (uint64_t)proc, (int)GetActiveProcessorGroupCount(), home);   /* (Triforce, 11-23) */
     return hos_x3d_pick(caches, ncaches, cores, ncores, (uint64_t)proc, (int)GetActiveProcessorGroupCount(), out);
 }
 #endif
+static uint64_t l3_home_mask;   /* ((Triforce, 11-23) hos_l3_home.h: the home, 0 for none; set with hos_x3d_cpus' mask) */
 static uint64_t hos_x3d_cpus(void) {
     static uint64_t mask = ~0ull;
     static SRWLOCK lk = SRWLOCK_INIT;
@@ -729,16 +894,29 @@ static uint64_t hos_x3d_cpus(void) {
         mask = 0;
 #if defined(_WIN32)
         HosX3d x;
+        HosL3Home h;
         const char *e = getenv("HOS_X3D");
         const int off = e && *e && !atoi(e);
-        const uint64_t die = x3d_detect(&x);
+        const uint64_t die = x3d_detect(&x, &h);
         if (x.why == HOS_X3D_USED && !off) mask = die;
         if (x.why == HOS_X3D_USED || x.why == HOS_X3D_FEW)   /* (a processor with L3 caches of two sizes: said either way) */
             hos_log("cpu: logical processors %#llx share the largest L3 cache (%llu MB, against %llu MB), %d cores: %s",
                     (unsigned long long)x.die, (unsigned long long)(x.big >> 20), (unsigned long long)(x.small >> 20), x.cores,
                     x.why == HOS_X3D_FEW ? "fewer than 8, so the game's threads are not kept there"
                     : off ? "not used (HOS_X3D=0)"
-                    : "the game's threads and the replay's core are kept there (HOS_X3D=0: as before)");
+                    : "the game's threads are kept there, and the replay's core when one is kept (HOS_X3D=0: as before)");
+        /* ((Triforce, 11-23) hos_l3_home.h: with no cache die, the home for the two threads that hand the frame over) */
+        const char *he = getenv("HOS_L3_HOME");
+        const int home_off = he && *he && !atoi(he);
+        if (!mask && h.why == HOS_L3_HOME_USED && !home_off) l3_home_mask = h.home;
+        if (h.why == HOS_L3_HOME_USED || h.why == HOS_L3_HOME_FEW)
+            hos_log("cpu: logical processors %#llx share one of %d L3 caches (%llu MB each), %d cores: %s",
+                    (unsigned long long)h.home, h.domains, (unsigned long long)(h.bytes >> 20), h.cores,
+                    h.why == HOS_L3_HOME_FEW ? "fewer than 6, so nothing is kept there"
+                    : mask ? "not used (the cache die is)"
+                    : home_off ? "not used (HOS_L3_HOME=0)"
+                    : "the game's main and presenting threads and the replay's core are kept there, the other threads "
+                      "anywhere (HOS_L3_HOME=0: as before)");
 #endif
     }
     const uint64_t m = mask;
@@ -746,6 +924,8 @@ static uint64_t hos_x3d_cpus(void) {
     return m;
 }
 
+/* ((Triforce, 11-22, the performance audit's OS-49) the mask HOS_SIM_CPU holds the process to, 0: none (hos_sim_cpu.h) */
+static uint64_t sim_cpu_mask;
 #if defined(_WIN32)
 /* (pick_reserved_core over the calling thread's group's cores; *cores: how many, 0 when they could not be read) */
 static uint64_t last_fastest_core(int *cores) {
@@ -757,6 +937,8 @@ static uint64_t last_fastest_core(int *cores) {
     GROUP_AFFINITY ga;
     const WORD group = GetThreadGroupAffinity(GetCurrentThread(), &ga) ? ga.Group : 0;
     const uint64_t die = hos_x3d_cpus();   /* (Triforce: the cores of the die the game's threads are kept on, when there is one) */
+    const uint64_t home = die ? 0 : l3_home_mask;   /* ((Triforce, 11-23) or of the home, hos_l3_home.h) */
+    const uint64_t allowed = process_cpus();        /* ((Triforce) only a core the process may run on wholly: reserved_candidate) */
     if (GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
         return 0;
     char *buf = (char *)malloc(len);
@@ -765,8 +947,11 @@ static uint64_t last_fastest_core(int *cores) {
             const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + at);
             if (!e->Size) break;
             if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount && e->Processor.GroupMask[0].Group == group &&
-                (!die || ((uint64_t)e->Processor.GroupMask[0].Mask & die))) {
-                masks[n] = (uint64_t)e->Processor.GroupMask[0].Mask;
+                (!die || ((uint64_t)e->Processor.GroupMask[0].Mask & die)) &&
+                (!home || ((uint64_t)e->Processor.GroupMask[0].Mask & home)) &&
+                (!sim_cpu_mask || ((uint64_t)e->Processor.GroupMask[0].Mask & sim_cpu_mask))) {   /* ((Triforce, OS-49) inside it) */
+                /* ((Triforce) listed and counted in *cores as before; no candidate outside the process's mask) */
+                masks[n] = reserved_candidate((uint64_t)e->Processor.GroupMask[0].Mask, allowed);
                 classes[n] = e->Processor.EfficiencyClass;
                 n++;
             }
@@ -776,26 +961,153 @@ static uint64_t last_fastest_core(int *cores) {
     *cores = n;
     return pick_reserved_core(masks, classes, n);
 }
+#elif !defined(__EMSCRIPTEN__)
+/* ((Triforce, 11-24, after Source A's) A Linux cpulist ("0-7", "0-11,16-19") as a mask of logical processors 0-63; 0 when it
+   does not parse */
+static uint64_t parse_cpu_list(const char *s) {
+    uint64_t mask = 0;
+    while (*s && *s != '\n') {
+        char *end;
+        long a = strtol(s, &end, 10), b = a;
+        if (end == s || a < 0) return 0;
+        s = end;
+        if (*s == '-') {
+            b = strtol(++s, &end, 10);
+            if (end == s || b < a) return 0;
+            s = end;
+        }
+        for (long i = a; i <= b && i < 64; i++) mask |= 1ull << i;
+        if (*s == ',') s++;
+        else if (*s && *s != '\n') return 0;
+    }
+    return mask;
+}
+/* ((Triforce, 11-24, after Source A's) Linux: Windows' EfficiencyClass has no file of its own, but on Intel's hybrid CPUs the
+   kernel lists the performance cores' logical processors in /sys/devices/cpu_core/cpus (the hybrid PMU; the efficiency cores
+   are in cpu_atom). Without it the last core was kept, and on those CPUs that is an efficiency core: a Core Ultra 7 265KF's
+   logical processor 19 (P-cores 0-7, E-cores 8-19). Those cores are class 1, the others 0, and pick_reserved_core chooses as
+   on Windows, among the cores the process may run on wholly. *cores: 0 when the file is not there (a CPU of one kind, AMD, an
+   older kernel): the last core, as before */
+static uint64_t last_fastest_core(int *cores) {
+    *cores = 0;
+    char line[256] = {0};
+    FILE *f = fopen("/sys/devices/cpu_core/cpus", "r");
+    if (!f) return 0;
+    const int read = fgets(line, sizeof line, f) != NULL;
+    fclose(f);
+    const uint64_t fast = read ? parse_cpu_list(line) : 0;
+    if (!fast) return 0;
+    static SYSTEM_LOGICAL_PROCESSOR_INFORMATION info[256];
+    DWORD len = sizeof info;
+    if (!GetLogicalProcessorInformation(info, &len)) return 0;
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) proc = ~(DWORD_PTR)0;
+    static uint64_t masks[256];
+    static unsigned char classes[256];
+    int n = 0;
+    for (DWORD i = 0; i < len / sizeof info[0] && n < 256; i++)
+        if (info[i].Relationship == RelationProcessorCore) {
+            masks[n] = reserved_candidate((uint64_t)info[i].ProcessorMask, (uint64_t)proc);
+            classes[n] = ((uint64_t)info[i].ProcessorMask & fast) != 0;
+            n++;
+        }
+    *cores = n;
+    return pick_reserved_core(masks, classes, n);
+}
 #endif
+int rx_async_replay(void);   /* (host/rx_backend.c: the replay on a thread of its own, RX_VK_ASYNC=1) */
+/* ((Triforce, 11-22, the performance audit's OS-49, after Source B's) HOS_SIM_CPU=<cores>/<threads>, a lab switch: the process
+   held to that many of the PC's cores (hos_sim_cpu.h), from host/hos_main.c before any thread. Not applied (unset, a value that
+   cannot be read, as many cores as the PC has, or the call refused): the variable is cleared, so that the renderer's pools
+   (gpu/vk/cpu_count.h) size by the whole PC too. Windows only: elsewhere the variable is left and the renderer reads it there
+   as nothing */
+void hos_sim_cpu_apply(void) {
+#if defined(_WIN32)
+    const char *e = getenv("HOS_SIM_CPU");
+    if (!e || !*e) return;
+    HosSimCpu s;
+    uint64_t mask = 0;
+    int n = 0;
+    if (hos_sim_cpu_parse(e, &s)) {
+        static uint64_t masks[256];
+        static unsigned char classes[256];
+        GROUP_AFFINITY ga;
+        const WORD group = GetThreadGroupAffinity(GetCurrentThread(), &ga) ? ga.Group : 0;
+        DWORD len = 0;
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            char *buf = (char *)malloc(len);
+            if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len))
+                for (DWORD at = 0; at < len && n < 256;) {
+                    const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *x = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + at);
+                    if (!x->Size) break;
+                    if (x->Relationship == RelationProcessorCore && x->Processor.GroupCount && x->Processor.GroupMask[0].Group == group) {
+                        masks[n] = (uint64_t)x->Processor.GroupMask[0].Mask;
+                        classes[n] = x->Processor.EfficiencyClass;
+                        n++;
+                    }
+                    at += x->Size;
+                }
+            free(buf);
+        }
+        mask = hos_sim_cpu_mask(masks, classes, n, hos_x3d_cpus(), s.cores);
+        if (mask && !SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)mask)) mask = 0;
+    }
+    if (!mask) {
+        hos_log("cpu: HOS_SIM_CPU=%s not applied (<cores>/<threads>, fewer cores than the %d here): the whole PC, as without it", e, n);
+        SetEnvironmentVariableA("HOS_SIM_CPU", NULL);
+        _putenv("HOS_SIM_CPU=");
+        return;
+    }
+    sim_cpu_mask = mask;
+    hos_log("cpu: HOS_SIM_CPU=%s (a lab switch): the process held to logical processors %#llx, %d of the %d cores; the renderer's "
+            "pools sized for %d threads", e, (unsigned long long)mask, s.cores, n, s.threads);
+#endif
+}
 uint64_t hos_reserved_cpus(void) {
     static uint64_t mask = ~0ull;
     if (mask != ~0ull) return mask;
     mask = 0;
-    if (getenv("HOS_RESERVE_CORE") && !atoi(getenv("HOS_RESERVE_CORE"))) return mask;
+    const char *e = getenv("HOS_RESERVE_CORE");
+    const int asked = e ? atoi(e) != 0 : -1;   /* ((Triforce, THREAD-49) -1: not set) */
+    if (!asked) return mask;
 #if defined(_WIN32)
     {
         int cores = 0;
         const uint64_t fast = last_fastest_core(&cores);
+        /* ((Triforce, 11-22, the performance audit's THREAD-49, after Source A's) on the cache die of a two-die X3D with
+           SMT off none is kept: hos_x3d.h. cores: the die's, where there is one) */
+        const uint64_t die = hos_x3d_cpus();
+        if (cores && fast && !hos_x3d_reserved(fast, die, cores, asked, rx_async_replay())) {
+            hos_log("cpu: no core kept for the replay on the cache die (HOS_RESERVE_CORE=1: one is)");
+            return mask;
+        }
         if (cores) return mask = fast;
+    }
+#elif !defined(__EMSCRIPTEN__)
+    {   /* ((Triforce, 11-24) Intel's hybrid CPUs on Linux: a performance core, last_fastest_core) */
+        int cores = 0;
+        const uint64_t fast = last_fastest_core(&cores);
+        if (cores && fast) {
+            hos_log("cpu: the replay's core on a performance core (hybrid, /sys/devices/cpu_core): %#llx of %d cores",
+                    (unsigned long long)fast, cores);
+            return mask = fast;
+        }
     }
 #endif
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION info[256];
     DWORD len = sizeof info;
     if (!GetLogicalProcessorInformation(info, &len)) return mask;
+    /* (Triforce) of the processors this process may run on. A process kept to some of them (taskset, a launcher's
+       affinity) had the PC's last core kept all the same, outside its set, and a thread may leave the set: the replay ran
+       there, beside whatever else did. A timed session kept to one CCD of a 7900X (CPUs 0-5,12-17) replayed on CPUs 11 and
+       23 of the other, with the builds: frames of 2-8 s whenever one ran, and a 13th core when none did. A core counts
+       when all its logical processors are allowed; with every processor allowed, the last core as before */
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) proc = ~(DWORD_PTR)0;
     int logical = 0;
     uint64_t last = 0;
     for (DWORD i = 0; i < len / sizeof info[0]; i++)
-        if (info[i].Relationship == RelationProcessorCore) {
+        if (info[i].Relationship == RelationProcessorCore && !((uint64_t)info[i].ProcessorMask & ~(uint64_t)proc)) {
             logical += __builtin_popcountll((uint64_t)info[i].ProcessorMask);
             if ((uint64_t)info[i].ProcessorMask > last) last = (uint64_t)info[i].ProcessorMask;
         }
@@ -809,6 +1121,12 @@ void hos_thread_pin(void *h, const char *name) {
         DWORD_PTR proc = 0, sys = 0;
         GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
         const uint64_t want = hos_x3d_thread_mask((uint64_t)proc, die, reserved);
+        if (want) SetThreadAffinityMask(h, (DWORD_PTR)want);
+    }
+    if (l3_home_mask && hos_l3_home_thread(name)) {   /* ((Triforce, 11-23) the main and presenting threads on the home, hos_l3_home.h) */
+        DWORD_PTR proc = 0, sys = 0;
+        GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+        const uint64_t want = hos_l3_home_thread_mask((uint64_t)proc, l3_home_mask, reserved);
         if (want) SetThreadAffinityMask(h, (DWORD_PTR)want);
     }
     static NameSpec pins[24], prios[24];
@@ -853,19 +1171,40 @@ int64_t hos_now_ns(void) {
     return (int64_t)((now.QuadPart / freq.QuadPart) * 1000000000LL + (now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
 }
 
-static void sleep_ns(int64_t ns);
-/* (virtual cores: a sleep gives the core up, SleepThread(0) offers it to a waiter as good) */
-void hos_sleep_ns(int64_t ns) {
+static void sleep_for(int64_t ns, int guest);
+/* ((Triforce, 11-22, the performance audit's OS-33) the game threads yielding through a short sleep now, and the short
+   sleeps that took the timer because the cap's worth already were: short_sleep.h, HOS_SHORT_SLEEP_POLLERS) */
+static int short_pollers;
+static int64_t short_capped;
+/* ((Triforce, 11-21, the performance audit's OS-31) the logical processors this process may run on (its affinity mask, as
+   the game starts with it): Windows with one processor group; 0, not known (more than one group, where the mask is one
+   group's and not the process's, or elsewhere) */
+static int process_threads(void) {
+    int threads = 0;
+#if defined(_WIN32)
+    DWORD_PTR proc = 0, sys = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys))
+        threads = __builtin_popcountll((uint64_t)proc);
+#endif
+    return threads;
+}
+/* (virtual cores: a sleep gives the core up, SleepThread(0) offers it to a waiter as good) guest: the game's own sleep */
+static void sleep_away(int64_t ns, int guest) {
     if (ns <= 0) {
         hos_vcore_yield();
         SwitchToThread();
         return;
     }
+    HOS_CHAIN(HOS_CHAIN_SLEEP, (uint64_t)ns);   /* ((Triforce) HOS_CHAIN) */
     const int away = hos_vcore_away();
-    sleep_ns(ns);
+    sleep_for(ns, guest);
     if (away) hos_vcore_back();
+    HOS_CHAIN(HOS_CHAIN_AWAKE, (uint64_t)ns);
 }
-static void sleep_ns(int64_t ns) {
+void hos_sleep_ns(int64_t ns) { sleep_away(ns, 0); }
+/* (the host's own sleep, as pace_wait_until takes it) */
+static void sleep_ns(int64_t ns) { sleep_for(ns, 0); }
+static void sleep_for(int64_t ns, int guest) {
     /* A high-resolution waitable timer (one per thread) sleeps to within ~0.5 ms without spinning; Sleep() rounds to
        the timer resolution, so without one the last millisecond is spun (threads that sleep in short steps, the
        vibration thread for one, used 15% of a core spinning). */
@@ -893,13 +1232,57 @@ static void sleep_ns(int64_t ns) {
     return;
 #endif
     /* Under a millisecond: yielded away until the time (the timer's ~0.5 ms granularity made TOTK's 20 us waits for
-       its job workers 25x longer, ~2000 a second on the frame's critical path). HOS_SHORT_SLEEP_TIMER=1: as before */
-    static int short_timer = -1;
-    if (short_timer < 0) short_timer = getenv("HOS_SHORT_SLEEP_TIMER") != NULL;
-    if (ns < 1000000 && !short_timer) {
-        while (hos_now_ns() < until)
-            if (!SwitchToThread()) YieldProcessor();
-        return;
+       its job workers 25x longer, ~2000 a second on the frame's critical path). ((Triforce, 11-21, OS-31) Not the game's
+       own sleeps where the processors are few: short_sleep.h. HOS_SHORT_SLEEP_TIMER=1: the timer always; 0: never; not
+       set: by the processors on Windows. Chosen once. (Triforce, 11-22, OS-33) The same word holds the cap on the game
+       threads that yield at once, HOS_SHORT_SLEEP_POLLERS: 0, no limit, unless that switch asks for one) */
+    static volatile LONG how_now = -1;
+    int word = (int)InterlockedCompareExchange(&how_now, -1, -1);
+    if (word < 0) {
+        const int threads = process_threads();
+        /* ((Triforce, 11-22, the performance audit's OS-32, after Source A's) off Windows the processors are not counted:
+           with the switch not set, short_sleep.h's SHORT_SLEEP_ELSEWHERE (all yield, as before, until a Steam Deck A/B).
+           HOS_SHORT_SLEEP_TIMER=game: the game's own on the timer at any count, on any system) */
+#if defined(_WIN32)
+        const int windows = 1;
+#else
+        const int windows = 0;
+#endif
+        const int how = short_sleep_timer_os(getenv("HOS_SHORT_SLEEP_TIMER"), threads, windows, SHORT_SLEEP_ELSEWHERE);
+        const int cap = short_sleep_pollers(getenv("HOS_SHORT_SLEEP_POLLERS"), getenv("HOS_SHORT_SLEEP_TIMER"), how, threads);
+        word = short_sleep_word(how, cap);
+        if (InterlockedCompareExchange(&how_now, word, -1) == -1) {
+            hos_log("sleep: sleeps under 1 ms: %s (%d logical processors for this process%s; HOS_SHORT_SLEEP_TIMER=1: all on the "
+                    "timer, game: the game's own on the timer, 0: all yield%s)", how == SHORT_SLEEP_ALL_TIMER ? "all on the timer"
+                    : how == SHORT_SLEEP_GUEST_TIMER ? "the game's own on the timer, the host's yield" : "all yield until their time",
+                    threads, threads ? "" : ": not known",
+                    windows ? "" : SHORT_SLEEP_ELSEWHERE == SHORT_SLEEP_GUEST_TIMER ? "; not set, off Windows: the game's own on the timer"
+                                                                                   : "; not set, off Windows: all yield");
+            if (cap)
+                hos_log("sleep: at most %d game threads yield through a short sleep at once, the next waits on the timer; the "
+                        "main and presentation threads always yield (HOS_SHORT_SLEEP_POLLERS)", cap);
+        } else word = (int)InterlockedCompareExchange(&how_now, -1, -1);   /* (another thread chose first: its choice) */
+    }
+    const int how = short_sleep_how(word);
+    if (short_sleep_yields(ns, how, guest)) {
+        /* ((Triforce, OS-33) the cap's gate: a counted sleeper over the cap takes the timer below, its count given back) */
+        int took;
+        if (short_sleep_poll_enter(&short_pollers, short_sleep_cap(word), guest, cur ? hos_thread_serial(cur) : 0, &took)) {
+            /* TICK-062 B4, HOS_SHORT_SLEEP_PAUSE=1: one yield, then a PAUSE loop to the deadline (SwitchToThread in a loop
+               keeps calling into the kernel and bounces the SMT sibling's work) */
+            static int pause_spin = -1;
+            if (pause_spin < 0) pause_spin = !(getenv("HOS_SHORT_SLEEP_PAUSE") && atoi(getenv("HOS_SHORT_SLEEP_PAUSE")) == 0);   /* ((Triforce) on by default since 11-21, lab +5.8%; =0: off */
+            if (pause_spin) {
+                if (hos_now_ns() < until) SwitchToThread();
+                while (hos_now_ns() < until) { YieldProcessor(); YieldProcessor(); YieldProcessor(); YieldProcessor(); }
+            } else {
+                while (hos_now_ns() < until)
+                    if (!SwitchToThread()) YieldProcessor();
+            }
+            short_sleep_poll_leave(&short_pollers, took);
+            return;
+        }
+        __atomic_add_fetch(&short_capped, 1, __ATOMIC_RELAXED);
     }
     if (!tried) {
         tried = 1;
@@ -937,6 +1320,9 @@ void hos_sleep_until_ns(int64_t until, int64_t margin_ns) {
 
 /* ---- nn::os threads -------------------------------------------------------------------------------------- */
 static HosThread *thread_arg(Ctx *c, uint64_t tt) {
+    /* ((Triforce) the calling thread's own ThreadType, the usual case: GetThreadPriority(GetCurrentThread()) ~2,400 times a
+       frame in Hyrule from the navigation workers: its own record, without the lookup) */
+    if (tt && cur && cur->guest_tt == tt) return cur;
     HosThread *t = hos_thread_of(tt);
     if (!t) hos_fatal(c, "unknown nn::os::ThreadType %#llx", (unsigned long long)tt);
     return t;
@@ -988,13 +1374,56 @@ HLE(_ZN2nn2os20ChangeThreadPriorityEPNS0_10ThreadTypeEi) {
     RET((uint32_t)hos_thread_priority(thread_arg(c, ARG(0)), 1, (int)ARG(1)));
 }
 
+/* (Triforce, 11-22, the performance audit's GAME-22, after Source B's) What the game asks for, in the log: a mask that
+   names two or more cores, which is what HOS_VCORE_WIDE=1 widens (vc_allowed), always; every mask when that switch is set
+   to anything or with the trace. Whether the switch can do anything in a game is read here: with no such line no thread
+   has a mask of more than one core and it changes nothing. The first 64 */
+static void core_mask_note(HosThread *t, int ideal, uint64_t mask) {
+    static volatile LONG logged;
+    static int every = -1;
+    if (every < 0) every = getenv("HOS_VCORE_WIDE") != NULL;
+    const int cores = hos_cores() > 8 ? 8 : hos_cores();
+    const int named = __builtin_popcountll(mask & ((1ull << cores) - 1));
+    if (named < 2 && !every && !hos_trace) return;
+    if (InterlockedIncrement(&logged) > 64) return;
+    hos_log("vcores: %s (priority %d) asks for ideal core %d and core mask %#llx, %d of the %d cores%s", t->name, t->priority,
+            ideal, (unsigned long long)mask, named, cores, named > 1 ? " (HOS_VCORE_WIDE=1: any core)" : "");
+}
 /* nn::os::SetThreadCoreMask(ThreadType*, int idealCore, unsigned long mask) */
 HLE(_ZN2nn2os17SetThreadCoreMaskEPNS0_10ThreadTypeEim) {
     HosThread *t = thread_arg(c, ARG(0));
     hos_thread_affinity(t, (int)ARG(1), ARG(2));
+    core_mask_note(t, (int)ARG(1), ARG(2));
 }
 
-HLE(_ZN2nn2os20GetCurrentCoreNumberEv) { RET((uint32_t)hos_thread_core(cur)); }
+/* TICK-062 A10, HOS_CORE_COUNT=1 (diagnostic, no behaviour change): per guest thread, the calls that ask for the core number
+   (nn::os::GetCurrentCoreNumber, svc 0x10) and the waits for a virtual core, logged every 5 s (cumulative) */
+int hos_core_count_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("HOS_CORE_COUNT") != NULL;
+    return on;
+}
+void hos_core_count_svc(void) { if (cur) cur->cc_svc++; }
+static void core_count_log(void) {
+    static volatile LONG64 last;
+    const int64_t now = hos_now_ns();
+    const int64_t l = last;
+    if (now - l < 5000000000LL || InterlockedCompareExchange64(&last, now, l) != l) return;
+    if (!l) return;
+    AcquireSRWLockShared(&threads_lock);
+    for (int i = 0; i < nthreads; i++) {
+        const HosThread *t = threads[i];
+        if (t->cc_hle + t->cc_svc + t->cc_vcw)
+            hos_log("corecount: %-24s core-number calls %lld (hle %lld, svc %lld), virtual-core waits %lld (%.1f ms)", t->name,
+                    (long long)(t->cc_hle + t->cc_svc), (long long)t->cc_hle, (long long)t->cc_svc, (long long)t->cc_vcw,
+                    t->cc_vcw_ns / 1e6);
+    }
+    ReleaseSRWLockShared(&threads_lock);
+}
+HLE(_ZN2nn2os20GetCurrentCoreNumberEv) {
+    if (hos_core_count_on()) { cur->cc_hle++; core_count_log(); }
+    RET((uint32_t)hos_thread_core(cur));
+}
 HLE(_ZN2nn2os26GetThreadAvailableCoreMaskEv) { RET((1u << hos_cores()) - 1); }   /* cores 0-2: what an application gets */
 
 HLE(_ZN2nn2os19GetCurrentStackInfoEPmS1_) {
@@ -1002,9 +1431,28 @@ HLE(_ZN2nn2os19GetCurrentStackInfoEPmS1_) {
     if (ARG(1)) G64(ARG(1)) = cur->stack_size;
 }
 
+/* (Triforce, 11-22, the performance audit's THREAD-41, after Source A's) The game's job system yields after every job
+   and actor callback, thousands of times a second. A yield is answered twice: hos_vcore_yield hands the virtual core to
+   a waiting game thread of equal or better priority, which is the console's yield, and SwitchToThread then gives the
+   processor up as well, a call into the kernel each time. Source A, with the game held to 4 processors, found half of
+   its six executors' CPU time inside that call and dropped it (mean frame 0.26 to 0.34 ms shorter there, nothing with
+   16); Windows still takes the processor from a thread at the end of its time slice.
+   HOS_OS_YIELD=0 drops the call here. Off unless asked for: not set or 1, both answers as before. It changes how the
+   game's threads wait and was not measured here, and a thread that yields in a loop for one waiting on its processor
+   then keeps it to the end of its slice, the stall to watch with 2 to 4 processors. Without virtual cores (HOS_VCORES=0)
+   the processor's yield is the only one, so it stays whatever the switch says. SleepThread(0) (sleep_away) and the
+   short sleeps' yields are not this and keep theirs. Read once */
+static int os_yield(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_OS_YIELD");
+        on = e && *e ? atoi(e) != 0 : 1;
+    }
+    return on;
+}
 HLE(_ZN2nn2os11YieldThreadEv) {
     hos_vcore_yield();
-    SwitchToThread();
+    if (os_yield() || !hos_vcores_on()) SwitchToThread();
 }
 /* HOS_SLEEP_LOG=1 (diagnostic): guest sleeps by caller (LR) every 5 s: count, asked, slept */
 void hos_sleep_logged(int64_t ns, uint64_t lr) {
@@ -1020,9 +1468,9 @@ void hos_sleep_logged(int64_t ns, uint64_t lr) {
     if (poll_cap && ns > poll_cap && ns <= 100000) ns = poll_cap;
     static int on = -1;
     if (on < 0) on = getenv("HOS_SLEEP_LOG") != NULL;
-    if (!on) { hos_sleep_ns(ns); return; }
+    if (!on) { sleep_away(ns, 1); return; }   /* ((Triforce, 11-21, OS-31) the game's own sleep: short_sleep.h) */
     const int64_t t0 = hos_now_ns();
-    hos_sleep_ns(ns);
+    sleep_away(ns, 1);
     const int64_t took = hos_now_ns() - t0;
     static SRWLOCK lk = SRWLOCK_INIT;
     static struct { uint64_t lr; int64_t n, asked, slept; } tab[64];
@@ -1044,6 +1492,11 @@ void hos_sleep_logged(int64_t ns, uint64_t lr) {
                 hos_log("sleep: lr %#llx: %lld calls, asked %.2f ms, slept %.2f ms (%.1f us each)",
                         (unsigned long long)tab[k].lr, (long long)tab[k].n, tab[k].asked / 1e6, tab[k].slept / 1e6,
                         tab[k].slept / 1e3 / tab[k].n);
+        /* ((Triforce, OS-33) the short sleeps that took the timer over the cap, HOS_SHORT_SLEEP_POLLERS) */
+        const int64_t capped = __atomic_exchange_n(&short_capped, 0, __ATOMIC_RELAXED);
+        if (capped)
+            hos_log("sleep: %lld short sleeps took the timer, the cap's worth of game threads yielding already "
+                    "(HOS_SHORT_SLEEP_POLLERS)", (long long)capped);
         memset(tab, 0, sizeof tab);
     }
     ReleaseSRWLockExclusive(&lk);
@@ -1225,6 +1678,7 @@ static void WINAPI fiber_main(void *p) {
     c->x[0] = f->arg;
     c->x[30] = 0;
     c->x[31] = (f->stack + f->size) & ~15ULL;
+    hos_fpcr_start(c);   /* (a new fiber has the default MXCSR and the FPCR of whoever started it) */
     a64_icall(c, f->fn);   /* FiberType* (*)(void*) */
     const uint64_t next = c->x[0];
     f->done = 1;
@@ -1327,9 +1781,13 @@ void hos_thread_log_handles(void) {
    then the one waiting longest). A waiter better than a holder asks it to give the core up (vc_kick), which it does at
    its next checkpoint (every nn::os call and SVC: hos_vcore_checkpoint), as Horizon would run the better thread at
    once. Guest code with no checkpoint (a spin loop) keeps its core, so a waiter that has waited too long runs anyway
-   without one (an "escape", logged with the holders): HOS_VCORE_ESCAPE_US for a better waiter (default 1000),
-   HOS_VCORE_ESCAPE_EQ_US otherwise (20000). Every 5 s the log has a "vcores:" line. GetCurrentCoreNumber answers the
-   core a thread holds. (Triforce) A waiter that asked a holder for its core spins for it before it sleeps (vc_spin). */
+   without one (an "escape", logged with the holders): HOS_VCORE_ESCAPE_US for a better waiter, HOS_VCORE_ESCAPE_EQ_US
+   otherwise (both 250000: 250 ms; vc_acquire has the defaults, and the one-core rule's own, HOS_VCORE_PIN_ESCAPE_MS). An
+   escape runs a thread with no core while the holder still runs on it, so two threads share that core's number and its
+   per-core state: it is a deadlock breaker, and it lasts only until the escaped thread's next block, after which the
+   thread waits for a core again as every other does (hos_vcore_away, hos_vcore_back). Every 5 s the log has a "vcores:"
+   line. GetCurrentCoreNumber answers the core a thread holds. (Triforce) A waiter that asked a holder for its core spins
+   for it before it sleeps (vc_spin). */
 #if !defined(__EMSCRIPTEN__)
 static SRWLOCK vc_lock = SRWLOCK_INIT;
 static HosThread *vc_owner[8];
@@ -1341,7 +1799,17 @@ static struct {
        threads spinning already); grant to run: from vc_grant until the waiter holds vc_lock again, after a spin and after a
        sleep (NX2navi's "core grant to run", runtime/kernel.c grant_at) */
     int64_t spun, slept, spin_ns, spin_capped, run_spin_ns, run_spin_n, run_sleep_ns, run_sleep_n, run_max_ns;
+    int64_t pin_waits;   /* ((Triforce, 11-23) waits past esc_eq kept to their one core behind a better holder: vc_acquire */
+    /* (Triforce, the AMD limits work) who the longest wait was: the waiter and the holders of the cores it may use, read a
+       millisecond into the wait (vc_acquire). The 5 s line says how long the longest wait was, not whose: the title screen's
+       hitches (frames of 50-250 ms "outside the replay and the present" while the movie plays) had waits of 70-190 ms with
+       no name on them */
+    char max_who[224];
 } vc_st;
+/* ((Triforce, 11-22, the performance audit's OS-51) the waits since the last present, beside vc_st's 5 s: their time summed
+   over the threads, how many, the longest. Added to with vc_lock held, taken by the present's look without it
+   (hos_vcore_waits_take; host/stall_host.h has the line) */
+static struct { int64_t ns, n, longest; } vc_gap;
 
 int hos_vcores_on(void) {
     static int on = -1;
@@ -1364,7 +1832,17 @@ static unsigned vc_allowed(HosThread *t) {
     static int any = -1;
     if (any < 0) any = getenv("HOS_VCORE_ANY") && atoi(getenv("HOS_VCORE_ANY")) != 0;
     if (any) return all;
+    /* (Triforce, 11-22, the performance audit's GAME-22, after Source B's) HOS_VCORE_WIDE=1: a thread whose mask names two
+       or more cores takes any free core. Source B's reason: the game's two main threads may run on two of three cores
+       only, where per-core job workers of better priority preempt them while the other cores stand idle a third of the
+       time. A one-core mask, which is what guards the game's lock-free per-core data, stays as it is, and so does a
+       thread with no mask. Off unless set: a widened thread runs under core numbers the console never gives it (the
+       risk HOS_VCORE_ANY has for every thread), Source B never measured it, and neither was it here. Whether any thread
+       has such a mask is in the log (core_mask_note). Read once */
+    static int wide = -1;
+    if (wide < 0) wide = getenv("HOS_VCORE_WIDE") && atoi(getenv("HOS_VCORE_WIDE")) != 0;
     unsigned m = (unsigned)(t->core_mask & all);
+    if (wide && __builtin_popcount(m) > 1) return all;
     if (!m) m = 1u << hos_thread_core(t);
     return m;
 }
@@ -1397,6 +1875,8 @@ static void vc_dequeue(HosThread *t) {
     t->vc_queued = 0;
 }
 /* core c is free: to the best waiter allowed on it; holding vc_lock */
+/* ((Triforce) HOS_CHAIN: a thread's wait for a core, and the grant that ends it; bit 63: never a guest address) */
+static uint64_t vc_chain_key(HosThread *t) { return 1ULL << 63 | (uint64_t)(uintptr_t)t; }
 static void vc_grant(int c) {
     HosThread *best = NULL;
     for (int i = 0; i < vc_nq; i++)
@@ -1405,6 +1885,7 @@ static void vc_grant(int c) {
     vc_dequeue(best);
     best->vc_grant_at = hos_now_ns();   /* ((Triforce) grant to run, taken where it holds vc_lock again: vc_acquire) */
     vc_take(best, c);
+    HOS_CHAIN(HOS_CHAIN_SIGNAL, vc_chain_key(best));
     WakeConditionVariable(&best->vc_cv);   /* (no one sleeps there when it spins: vc_spin reads vc_held) */
 }
 static void vc_stats_locked(int64_t now) {
@@ -1420,6 +1901,11 @@ static void vc_stats_locked(int64_t now) {
             (long long)vc_st.slept, vc_st.run_spin_n ? vc_st.run_spin_ns / 1e3 / vc_st.run_spin_n : 0.0,
             (long long)vc_st.run_spin_n, vc_st.run_sleep_n ? vc_st.run_sleep_ns / 1e3 / vc_st.run_sleep_n : 0.0,
             (long long)vc_st.run_sleep_n, vc_st.run_max_ns / 1e3);
+    if (vc_st.pin_waits)   /* ((Triforce, 11-23) vc_acquire: the escapes the one-core rule held back) */
+        hos_log("vcores: %lld waits held to their one core past the escape, behind a holder of better priority there "
+                "(HOS_VCORE_PIN_ESCAPE_MS=0: they escape at HOS_VCORE_ESCAPE_EQ_US, as before)", (long long)vc_st.pin_waits);
+    if (vc_st.max_ns >= 20000000 && vc_st.max_who[0])   /* (20 ms: more than a frame at 60 fps) */
+        hos_log("vcores: the longest wait, %.1f ms: %s", vc_st.max_ns / 1e6, vc_st.max_who);
     memset(&vc_st, 0, sizeof vc_st);
     vc_st.since = now;
 }
@@ -1449,7 +1935,8 @@ static int vc_spin_max(void) {
         const char *e = getenv("HOS_VCORE_SPIN_MAX");
         SYSTEM_INFO si;
         GetSystemInfo(&si);
-        const int n = e ? atoi(e) : vc_spin_most((int)si.dwNumberOfProcessors);
+        /* ((Triforce, 11-22, OS-49) by the processors HOS_SIM_CPU leaves the process, when it holds it) */
+        const int n = e ? atoi(e) : vc_spin_most(sim_cpu_mask ? hos_sim_cpu_count(sim_cpu_mask) : (int)si.dwNumberOfProcessors);
         most = n < 0 ? 0 : n;
     }
     return most;
@@ -1472,9 +1959,14 @@ static int vc_spin(HosThread *t, int64_t ns) {
     return 1;
 }
 static void vc_acquire(HosThread *t) {
-    static int64_t esc_better = -1, esc_eq, slice, spin;
+    static int64_t esc_better = -1, esc_eq, slice, spin, pin_esc;
     if (esc_better < 0) {
         esc_eq = vc_env_ns("HOS_VCORE_ESCAPE_EQ_US", 250000);
+        {   /* ((Triforce, 11-23) a waiter held to one core behind a better holder: its escape's backstop, below) */
+            const char *e = getenv("HOS_VCORE_PIN_ESCAPE_MS");
+            const long long ms = e && *e ? atoll(e) : 5000;
+            pin_esc = ms > 0 ? ms * 1000000LL : 0;
+        }
         {   /* ((Triforce) the spin, vc_spin: HOS_VCORE_SPIN_US, up to a second; off where no thread may spin) */
             const int64_t s = vc_env_ns("HOS_VCORE_SPIN_US", 250);
             spin = !vc_spin_max() || s <= 0 ? 0 : s > 1000000000LL ? 1000000000LL : s;
@@ -1496,11 +1988,14 @@ static void vc_acquire(HosThread *t) {
         return;
     }
     const int64_t t0 = hos_now_ns();
+    HOS_CHAIN(HOS_CHAIN_WAIT, vc_chain_key(t));
     t->vc_since = t0;
     t->vc_queued = 1;
     if (vc_nq < 1024) vc_queue[vc_nq++] = t;
     vc_st.waits++;
     int spun = 0, slept = 0, ended = 0;   /* ((Triforce) the spin tried, a sleep taken, the wait ended in the spin) */
+    int pin_noted = 0;                    /* ((Triforce, 11-23) this wait counted in vc_st.pin_waits */
+    char holders[160] = "";               /* ((Triforce) the holders of t's cores, a millisecond into the wait) */
     for (;;) {
         /* the worst holder worse than t on a core t may use gives it up at its next checkpoint; after
            HOS_VCORE_SLICE_US (2000) of waiting, a holder as good as t does too (a time slice: Horizon would leave
@@ -1515,11 +2010,17 @@ static void vc_acquire(HosThread *t) {
         if (!worst && hos_now_ns() - t0 > slice)
             for (int k = 0; k < vc_cores() && !worst; k++)
                 if ((m >> k & 1) && vc_owner[k] && vc_owner[k]->priority == t->priority) worst = vc_owner[k];
-        if (worst && !worst->vc_kick) {
-            worst->vc_kick = worst->priority > t->priority ? 1 : 2;
+        if (worst) {
+            if (!worst->vc_kick) {
+                worst->vc_kick = worst->priority > t->priority ? 1 : 2;
+                vc_st.kicks++;
+            }
+            /* ((Triforce) the interrupt published at every look, also for a request already pending: it repairs one whose
+               interrupt went to a context the holder no longer runs (it switched to or from a fiber between the read of
+               run_ctx and the store, so its loops never saw it and only its next nn::os call or SVC, or the waiter's
+               escape, ended the wait). A holder that sees it twice finds no request the second time: vc_yield) */
             Ctx *rc = worst->run_ctx;   /* (a fiber's context while it runs one) */
             __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELAXED);
-            vc_st.kicks++;
         }
         /* (Triforce) a holder was asked for a core t may use: a spin for it first, once a wait (vc_spin). A release in
            the spin granted t its core (vc_held), the only one it then holds; else a core freed that no waiter took */
@@ -1546,9 +2047,34 @@ static void vc_acquire(HosThread *t) {
             vc_take(t, c);
             break;
         }
+        if (!holders[0]) {
+            int len = 0;
+            for (int k = 0; k < vc_cores() && len < 120; k++)
+                if ((m >> k & 1) && vc_owner[k])
+                    len += snprintf(holders + len, sizeof holders - len, " core %d: %s (%d)%s;", k, vc_owner[k]->name,
+                                    vc_owner[k]->priority, vc_owner[k]->vc_kick ? " asked" : "");
+        }
         const int64_t waited = hos_now_ns() - t0;
-        if (waited > (worst ? esc_better : esc_eq)) {
+        /* ((Triforce, 11-23) A waiter held to one core, behind a holder of better priority there, does not escape at
+           esc_eq: Horizon never runs it then, and the game pins threads to another's core so the two never overlap.
+           0.7.0's load crash in f_80119570 (an effect graph's owner half made, read 0x48 / garbage +0x48) came each time
+           right after PreActorModelCompose escaped core 1 or 2 while BaseProcCreateAndDeleteThread held it. A backstop
+           at HOS_VCORE_PIN_ESCAPE_MS (5000; 0: as before) stays for a holder that never gives the core up at all */
+        int64_t limit = worst ? esc_better : esc_eq;
+        if (!worst && pin_esc && (m & (m - 1)) == 0) {
+            const int k = __builtin_ctz(m);
+            HosThread *h = k < vc_cores() ? vc_owner[k] : NULL;
+            if (h && h->priority < t->priority) {
+                limit = pin_esc;
+                if (waited > esc_eq && !pin_noted) {
+                    pin_noted = 1;
+                    vc_st.pin_waits++;
+                }
+            }
+        }
+        if (waited > limit) {
             vc_dequeue(t);
+            t->vc_escaped = 1;   /* (until its next block: hos_vcore_away) */
             vc_st.escapes++;
             static int logged;
             if (logged < 40) {
@@ -1566,8 +2092,15 @@ static void vc_acquire(HosThread *t) {
         }
     }
     const int64_t now = hos_now_ns(), waited = now - t0;
+    HOS_CHAIN(HOS_CHAIN_WOKE, vc_chain_key(t));
     vc_st.wait_ns += waited;
-    if (waited > vc_st.max_ns) vc_st.max_ns = waited;
+    if (waited > vc_st.max_ns) {
+        vc_st.max_ns = waited;
+        if (holders[0]) snprintf(vc_st.max_who, sizeof vc_st.max_who, "%s (priority %d) waited for%s", t->name, t->priority, holders);
+        else vc_st.max_who[0] = 0;
+    }
+    __atomic_add_fetch(&vc_gap.ns, waited, __ATOMIC_RELAXED), __atomic_add_fetch(&vc_gap.n, 1, __ATOMIC_RELAXED);   /* ((Triforce, OS-51)) */
+    if (waited > __atomic_load_n(&vc_gap.longest, __ATOMIC_RELAXED)) __atomic_store_n(&vc_gap.longest, waited, __ATOMIC_RELAXED);
     if (ended) vc_st.spun++;   /* ((Triforce) every wait ends in the spin or after a sleep) */
     else if (slept) vc_st.slept++;
     if (t->vc_grant_at) {   /* ((Triforce) granted by a release: from the grant until it runs) */
@@ -1577,6 +2110,7 @@ static void vc_acquire(HosThread *t) {
         if (run > vc_st.run_max_ns) vc_st.run_max_ns = run;
         t->vc_grant_at = 0;
     }
+    t->cc_vcw++, t->cc_vcw_ns += waited;   /* (HOS_CORE_COUNT) */
     vc_stats_locked(now);
     ReleaseSRWLockExclusive(&vc_lock);
 }
@@ -1613,15 +2147,37 @@ static void vc_yield(HosThread *t, int strict) {
     vc_release(t);
     vc_acquire(t);
 }
+/* 1 when the caller is to take a core again after its block (hos_vcore_back): it gave its core up, or it has run without
+   one since an escape. An escape lasts until the thread's next block, as every other thread waits for a core after one;
+   it took none again before, so an escaped thread ran with no core, and under the core number of a core another thread
+   held, for the rest of its life: beside a thread held to that same one core too, which the wait in vc_acquire (the
+   11-23 one-core rule) is there to prevent. Only the outermost of nested blocks takes the core again */
 int hos_vcore_away(void) {
     HosThread *t = cur;
-    if (!hos_vcores_on() || !t || !t->vc_held) return 0;
+    if (!hos_vcores_on() || !t) return 0;
+    if (!t->vc_held) {
+        const int escaped = t->vc_escaped;   /* (only the outermost block of nested ones takes the core again) */
+        t->vc_escaped = 0;
+        return escaped;
+    }
     vc_release(t);
     return 1;
 }
 void hos_vcore_back(void) {
     HosThread *t = cur;
-    if (hos_vcores_on() && t && !t->vc_held) vc_acquire(t);
+    if (!hos_vcores_on() || !t) return;
+    /* after it the thread holds a core or has escaped again (vc_acquire sets the flag again): the escape the flag stood
+       for has ended, also at a back without its away (a thread's start). A flag left up while a core is held would make
+       a later inner block's away answer 1 and take a core in the middle of the outer block */
+    t->vc_escaped = 0;
+    if (!t->vc_held) vc_acquire(t);
+}
+/* ((Triforce, 11-22, the performance audit's OS-51) the waits for a core since the last take: their summed time, how many,
+   the longest; all left at zero. No lock: a wait that ends meanwhile is in this take or the next) */
+void hos_vcore_waits_take(int64_t *ns, int64_t *count, int64_t *longest) {
+    *ns = __atomic_exchange_n(&vc_gap.ns, 0, __ATOMIC_RELAXED);
+    *count = __atomic_exchange_n(&vc_gap.n, 0, __ATOMIC_RELAXED);
+    *longest = __atomic_exchange_n(&vc_gap.longest, 0, __ATOMIC_RELAXED);
 }
 /* Lifted code calls this from its interrupt polls with the loop's guest registers still in host registers (a64_poll_cur,
    mkw_glue.c: the poll hands over no context, so the compiler need not spill them). It, and everything it calls, must never
@@ -1662,6 +2218,15 @@ void hos_vcore_yield(void) {
     HosThread *t = cur;
     if (hos_vcores_on() && t) vc_yield(t, 0);
 }
+/* ((Triforce, 11-21) a waiter asked the calling thread for its core (vc_kick): nn_os_sync.c's spins before a sleep stop at once
+   then, where they spun on with the core held for up to HOS_SPIN_US (20 us) while the waiter could not run. HOS_SPIN_YIELD=0:
+   the spins never look, as before */
+int hos_vcore_asked(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("HOS_SPIN_YIELD") && atoi(getenv("HOS_SPIN_YIELD")) == 0);
+    HosThread *t = cur;
+    return on && t && t->vc_held && t->vc_kick;
+}
 /* SleepConditionVariableSRW for guest threads: the core given up for the wait; after it the lock is let go while a
    core is taken again (waiting for a core while holding it could stall the thread that will wake the next waiter),
    so callers see a spurious wake-up and look at their condition again, as they do anyway */
@@ -1679,6 +2244,7 @@ int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
 int hos_vcores_on(void) { return 0; }
 int hos_vcore_away(void) { return 0; }
 void hos_vcore_back(void) {}
+void hos_vcore_waits_take(int64_t *ns, int64_t *count, int64_t *longest) { *ns = *count = *longest = 0; }
 void hos_vcore_checkpoint(void) {}
 void hos_vcore_yield(void) {}
 int hos_cv_sleep(void *cv, void *lk, unsigned ms) {

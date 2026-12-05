@@ -9,6 +9,8 @@ typedef struct { uint64_t x[32]; } Ctx;
 static _Alignas(8) uint8_t guest[4096];
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
 static void *guest_ptr(uint64_t address) { CHECK(address < sizeof guest); return guest + address; }
+/* (host/hos.h's, over this fixture's guest: NULL unless all n bytes lie in it) */
+static void *hos_guest_range(uint64_t a, uint64_t n) { return a < sizeof guest && n <= sizeof guest - a ? guest + a : NULL; }
 #define GP(a) guest_ptr(a)
 #define G64(a) (*(uint64_t *)GP(a))
 #define G32(a) (*(uint32_t *)GP(a))
@@ -20,6 +22,8 @@ static void hos_log(const char *format, ...) { (void)format; }
 /* (host/rx_backend.c's: the lazy write-back's calls around the wave buffer dump, which no switch turns on here) */
 static int hos_guest_io_begin(const void *p, uint64_t n) { (void)p; (void)n; return 0; }
 static void hos_guest_io_end(int held) { CHECK(!held); }
+/* ((Triforce, 11-21, MEM-09) host/mkw_glue.c's: the dump's buffer read once before the kernel's write; not what is tested) */
+static void hos_guest_touch(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 
 /* Single-threaded test boundaries: the mixer's frames run between the game's calls, as its thread can. */
 static int lock_depth;

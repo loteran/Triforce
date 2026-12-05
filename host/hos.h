@@ -54,6 +54,10 @@ int hos_game_is_mkw(void);
 /* (mkw_glue.c) guest pages made usable by host APIs. (Triforce) 1: committed, 0: the commit failed (logged), -1: not in
    the guest window (logged) */
 int hos_commit(uint64_t addr, uint64_t size);
+/* ((Triforce, 11-21, MEM-09) mkw_glue.c) before guest memory goes to the kernel: each of its pages read once, so that one
+   only reserved is committed (the heap committed as it is touched: hos_heap_on_touch, set by SetMemoryHeapSize) */
+extern int hos_heap_on_touch;
+void hos_guest_touch(uint64_t addr, uint64_t size);
 /* (Triforce) the guest memory census (hos_mem.c, host/guest_census.h): each place that commits, maps or lets go of guest
    pages says what it did. COMMITTED: handed out and committed (before the commit itself); TOUCHED: committed on a first
    touch; PAGES, MAPPED: the game's own pages and physical maps; DECOMMITTED: let go and decommitted; ZEROED: let go and
@@ -84,6 +88,18 @@ void web_mark_written(const void *p, size_t n);   /* (hos/web/win32.c: guest mem
 #else
 #define HOS_WRITTEN(p, n) ((void)0)
 #endif
+/* ((Triforce, 11-22, the performance audit's MEM-13, after Source A's; HOS_MEM_ZERO_MARK=1, off unless set) Guest memory
+   filled by host code: the freed pages a Vulkan import holds, which are zeroed in place and not discarded. The renderer
+   does not see a bare memset (the soft write watch knows what guest code and HOS_WRITTEN mark), so its mirror, its
+   captures and the write-back's shadow kept the freed bytes, and a later write-back could put them back over the zeros.
+   With the switch the fill is marked written: the memset first and the mark after it, since a capture takes the mark
+   before it copies the page. Without it: a plain memset, as before. Off until it is measured at arrivals: the marked
+   zeros are pages the captures and the mirror syncs then copy */
+int hos_mem_zero_mark(void);   /* (hos_mem.c: HOS_MEM_ZERO_MARK, read once) */
+static inline void hos_guest_fill(uint64_t a, int v, uint64_t n) {
+    memset(GP(a), v, (size_t)n);
+    if (hos_mem_zero_mark()) HOS_WRITTEN(GP(a), (size_t)n);
+}
 #ifdef A64_MEM_ZERO
 extern uint64_t hos_space_end;   /* web: the guest window ends where the host's own data starts (hos_main.c) */
 #define HOS_SPACE_END hos_space_end
@@ -98,11 +114,15 @@ static inline void *hos_guest_range(uint64_t a, uint64_t n) {
 }
 #define HOS_TICK_HZ 31250000ULL   /* (mkw-recomp: the Switch 2 counter; the SDK checks it at init) */
 
-/* ---- logging: HOS_TRACE=1 logs every HLE call that uses HOS_TRACE_CALL */
+/* ---- logging: HOS_TRACE=1 logs every HLE call that uses HOS_TRACE_CALL. hos_log is info; (Triforce) hos_log_at gives a line
+   another level, written after the thread's tag ("[hos host] [trace] vk: ..."), for a log viewer to show or leave out
+   (docs/development.md, Log levels) */
+enum { HOS_LOG_ERROR, HOS_LOG_WARN, HOS_LOG_INFO, HOS_LOG_DEBUG, HOS_LOG_TRACE };
 extern int hos_trace;
 void hos_log(const char *fmt, ...);
+void hos_log_at(int level, const char *fmt, ...);
 void hos_log_flush(void);
-#define HOS_TRACE_CALL(name) do { if (hos_trace) hos_log("%s(%#llx, %#llx, %#llx, %#llx) lr %#llx", name, \
+#define HOS_TRACE_CALL(name) do { if (hos_trace) hos_log_at(HOS_LOG_TRACE, "%s(%#llx, %#llx, %#llx, %#llx) lr %#llx", name, \
     (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2], \
     (unsigned long long)c->x[3], (unsigned long long)c->x[30]); } while (0)
 void hos_fatal(Ctx *c, const char *fmt, ...);
@@ -111,6 +131,7 @@ void hos_fatal(Ctx *c, const char *fmt, ...);
 uint64_t hos_sys_alloc(uint64_t size, uint64_t align);     /* zeroed, from the system region, never freed */
 uint64_t hos_region_alloc(uint64_t size, uint64_t align);  /* address space above the heap */
 void hos_region_free(uint64_t addr);
+int hos_regions(uint64_t (*out)[2], int cap);   /* ((Triforce) the regions held: {start, end}, at most cap; how many */
 void hos_mem_init(uint64_t image_end);
 extern uint64_t hos_heap_size, hos_heap_used, hos_total_memory, hos_program_size;
 
@@ -128,6 +149,7 @@ void hos_thread_join(HosThread *t);
 void hos_thread_destroy(HosThread *t);
 void hos_thread_set_name(HosThread *t, const char *name);
 void hos_thread_pin(void *h, const char *name);   /* HOS_PIN: host CPU affinity by thread name */
+void hos_sim_cpu_apply(void);   /* ((Triforce, 11-22, OS-49) HOS_SIM_CPU, a lab switch: hos_sim_cpu.h; before any thread */
 int hos_game_cores(void);   /* totk_cores.c: HOS_GAME_CORES, or 0 */
 const char *hos_thread_name(HosThread *t);
 void hos_thread_affinity(HosThread *t, int ideal, uint64_t mask);
@@ -135,13 +157,27 @@ uint64_t hos_thread_mask(HosThread *t);
 int hos_thread_priority(HosThread *t, int set, int value);
 int hos_thread_core(HosThread *t);
 int hos_cores(void);
+/* ((Triforce) ProjectReLink's) MXCSR's FTZ and DAZ follow the guest's FPCR.FZ once a lift with A64_NATIVE_FP asked
+   (hos_fpcr_follow, from its constructor): after its MSR FPCR (hos_fpcr_sync) and at a thread's and a fiber's start */
+void hos_fpcr_follow(void);
+void hos_fpcr_sync(Ctx *c);
+void hos_fpcr_start(const Ctx *c);
 /* virtual cores (hos_thread.c, HOS_VCORES=1): a guest thread gives its core up for a block (hos_vcore_away: 1 if it
-   held one) and takes one again after it (hos_vcore_back); checkpoints hand it to a better waiter that asked */
+   held one, or ran without one since an escape) and takes one again after it (hos_vcore_back); checkpoints hand it to a
+   better waiter that asked */
 int hos_vcores_on(void);
 int hos_vcore_away(void);
 void hos_vcore_back(void);
 void hos_vcore_checkpoint(void);
+/* ((Triforce) HOS_CHAIN=<path> (hos_chain.c, diagnostic): blocks, wake-ups, sleeps and presents of the guest threads for
+   scripts/chain.py's critical path. kind: a wait that blocks begins / ends, a signal that can end one, a sleep begins /
+   ends, a present. lr 0: the current guest context's. Off: one load and a branch */
+enum { HOS_CHAIN_WAIT = 1, HOS_CHAIN_WOKE, HOS_CHAIN_SIGNAL, HOS_CHAIN_SLEEP, HOS_CHAIN_AWAKE, HOS_CHAIN_PRESENT };
+extern volatile int hos_chain_on;
+void hos_chain_note(int kind, uint64_t key, uint64_t lr);
+#define HOS_CHAIN(kind, key) do { if (__builtin_expect(hos_chain_on, 0)) hos_chain_note((kind), (key), 0); } while (0)
 void hos_vcore_yield(void);
+int hos_vcore_asked(void);                                 /* a waiter asked this thread for its core (vc_kick) */
 int hos_cv_sleep(void *cv, void *srw_lock, unsigned ms);   /* SleepConditionVariableSRW (exclusive) for guest threads */
 void hos_thread_boost(int level);
 void hos_thread_stack(HosThread *t, uint64_t *addr, uint64_t *size);
@@ -152,6 +188,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size);           /* the calling host th
 uint32_t hos_thread_handle(HosThread *t);
 HosThread *hos_thread_by_handle(uint32_t h);
 int hos_thread_prio(HosThread *t);
+int hos_thread_serial(HosThread *t);   /* ((Triforce, OS-33) a thread the frame waits on: host/short_sleep.h) */
 void hos_thread_wait(HosThread *t, int64_t timeout_ns, int *timed_out);   /* < 0: forever */
 void hos_thread_wake(HosThread *t);
 

@@ -257,6 +257,8 @@ def cpp_checks(tools, timeout):
     out.append((fge, build_and_run(fge, ["-Wall", "-Wextra", "-Werror"], [])))
     fsh = "gpu/vk/tests/fsr_sharpen_test.cpp"   # (the FSR sharpening row's strength for AMD's library: fsr_sharpen.h)
     out.append((fsh, build_and_run(fsh, ["-Wall", "-Wextra", "-Werror"], [])))
+    far = "gpu/vk/tests/far_branch_test.cpp"   # (programs over 1 MiB lower; branches past 8 MiB of lowered code are absolute)
+    out.append((far, build_and_run(far, ["-O1", "-Wno-everything", "-I" + eden, "-I" + compat], [])))
     return out, ([] if cxx else ["a C++ compiler"])
 
 
@@ -283,6 +285,11 @@ def compile_all():
 
 
 def main():
+    # ((Triforce) a check's output with a character the console's code page lacks (U+FFFD on cp1252) no longer stops the run
+    # and loses every later result)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("names", nargs="*")
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 2)

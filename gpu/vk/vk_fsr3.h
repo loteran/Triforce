@@ -38,6 +38,9 @@ struct Inputs {
     VkImageView color = VK_NULL_HANDLE;
     VkImageView depth = VK_NULL_HANDLE;
     VkImageView motion = VK_NULL_HANDLE;
+    /// ((Triforce) The reactive mask, or null for none: R8 at the render size, 0..1, how much of the pixel was blended over
+    /// the scene without depth or motion of its own (vk_reactive.h)
+    VkImageView reactive = VK_NULL_HANDLE;
     uint32_t render_width = 0, render_height = 0;
     uint32_t upscale_width = 0, upscale_height = 0;
     float jitter[2]{};
@@ -101,7 +104,8 @@ bool fsr3_idle();
 
 /// FSR 3.1 upscales: the Insert menu's Upscaler row says FSR 3.1 or its Native AA (upscaler_rows.h FSR3, FSR3_AA) and
 /// neither RX_VK_DLSS nor RX_VK_FSR4 is set over it (vk_temporal.h temporal_env_chosen), or RX_VK_FSR=1 or 2; and
-/// Triforce's own passes run here, AMD's library (vk_ffx3.h) not drawing it in their place
+/// Triforce's own passes run here, AMD's library (vk_ffx3.h) not drawing it in their place. ((Triforce, 11-26) The row as
+/// applied, vk_menu.h applied_dlss)
 bool fsr3_wanted();
 /// FSR 3.1 asked (the row's, or RX_VK_FSR=1 or 2), whichever draws it: AMD's own library through the temporal chain (vk_ffx3.cpp,
 /// when it loads: vk_temporal.cpp's temporal_mode then says FSR3) or Triforce's own passes here (fsr3_wanted)
@@ -109,6 +113,14 @@ bool fsr3_requested();
 /// ...as its Native AA, the 3D at full size: the row's AMD FSR 3.1 Native AA, or RX_VK_FSR=2 (1: the Render resolution
 /// row's mode, whatever the row says), whichever draws it
 bool fsr3_native();
+/// ((Triforce, 11-26) The same for a choice of the Upscaler row (an opts.dlss value: the menu's row as it is being stepped).
+/// now: and not while N64 Classic's 3D pass draws in its place (vk_temporal.h temporal_mode_of)
+bool fsr3_wanted_of(int choice, bool now);
+bool fsr3_native_of(int choice, bool now);
+/// (linux fork) FSR 3.1 asked for by a choice of the row, whichever draws it (fsr3_requested's), and asked for and drawn by
+/// either: Triforce's own passes (fsr3_wanted_of) or AMD's library through the temporal chain
+bool fsr3_requested_of(int choice, bool now);
+bool fsr3_runs_of(int choice, bool now);
 
 /// A gameplay upscale's dispatch, as vk_temporal.h's temporal_upscale takes it (vk_draw.cpp's fsr3_stand_in finds them the same
 /// way). With FSR 3.1's frame interpolation on, the dispatch's input and this frame's camera become its inputs here

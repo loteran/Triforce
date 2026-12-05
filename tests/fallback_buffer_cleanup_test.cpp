@@ -2,8 +2,10 @@
 // initialization/BDA functions are included verbatim from current vk_draw.cpp.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -18,11 +20,20 @@ constexpr VkBufferUsageFlags VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 1;
 constexpr VkBufferUsageFlags VK_BUFFER_USAGE_TRANSFER_DST_BIT = 2;
 constexpr VkBufferUsageFlags VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT = 4;
 constexpr VkBufferUsageFlags VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 8;
+constexpr VkBufferUsageFlags VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 16;
 constexpr int VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1;
 struct VkBufferDeviceAddressInfo { int sType; VkBuffer buffer = 0; };
 struct { int device = 1; } dev;
 namespace Shader::Backend::SPIRV {
 constexpr uint64_t MESH_FALLBACK_CAPACITY = 5, MESH_FALLBACK_HEADER_WORDS = 8, MESH_FALLBACK_RECORD_WORDS = 16;
+// (mma_layout.h mesh_fallback_global_attributes: the records buffer then holds the attribute regions' pool past the records)
+constexpr uint64_t MESH_FALLBACK_POOL_OFFSET = 128, MESH_FALLBACK_POOL_BYTES = 64;
+constexpr uint64_t MESH_FALLBACK_RECORDS_LIMIT = 1024;   // (the largest records buffer made: these all fit)
+inline bool mesh_fallback_global_attributes = false;
+// (mma_layout.h mesh_fallback_shared_warp: its counters past the records, or past the pool; the pool's own wait counts there too)
+constexpr uint64_t WARP_COUNTER_BYTES = 16;
+inline bool mesh_fallback_shared_warp = false;
+inline bool MeshFallbackCounters() { return mesh_fallback_shared_warp || mesh_fallback_global_attributes; }
 }
 struct Program {
     uint32_t fallback_vertices_per_workgroup = 3;
@@ -37,13 +48,15 @@ static Allocation poison;
 static std::unordered_map<VkBuffer, VmaAllocation> live;
 static unsigned create_calls, destroy_calls, address_calls;
 static unsigned fail_create, zero_address;
+static VkBufferUsageFlags records_usage;   // (the first buffer made: the records)
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
-static bool create_buffer(uint64_t size, VkBufferUsageFlags, bool,
+static bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool,
                           VkBuffer& buffer, VmaAllocation& allocation, void**) {
     require(size != 0, "fixture received a zero allocation size");
     ++create_calls;
+    if (create_calls == 1) records_usage = usage;
     if (create_calls == fail_create) {
         // An output written on failure must never be treated as a confirmed allocation.
         buffer = 0xffff;
@@ -70,6 +83,8 @@ static uint64_t vkGetBufferDeviceAddress(int device, const VkBufferDeviceAddress
     require(live.contains(info->buffer), "queried an unconfirmed allocation");
     return ++address_calls == zero_address ? 0 : info->buffer * 4096;
 }
+
+static void logf(const char*, ...) {}   // ((11-21, MEM-154) the new pairs' line)
 
 #include "fallback_actual.inc"
 
@@ -143,6 +158,24 @@ static void run(const std::string& name) {
         success_reuse(false);
     } else if (name == "task_success") {
         success_reuse(true);
+    } else if (name == "pool_records") {
+        // (the attribute regions' pool: the records buffer reaches its end, then the counters its wait counts in; the payload as
+        // without it)
+        Shader::Backend::SPIRV::mesh_fallback_global_attributes = true;
+        require(fallback_buffers_of(p, out) && out && out->records_address, "initialization with the pool failed");
+        require(out->records_bytes == 128 + 64 + 16, "the records buffer does not hold the pool, and its counters, past the records");
+        require(out->payload_bytes == 44, "the pool changed the payload buffer");
+        require(records_usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "the pool's counters cannot be copied out of the records");
+    } else if (name == "warp_counters" || name == "warp_counters_pool") {
+        // (the shared warp's counters: right past the records' regular end, with the pool or without, and the buffer a copy's source)
+        Shader::Backend::SPIRV::mesh_fallback_shared_warp = true;
+        Shader::Backend::SPIRV::mesh_fallback_global_attributes = name == "warp_counters_pool";
+        require(fallback_buffers_of(p, out) && out && out->records_address, "initialization with the shared warp failed");
+        require(out->records_bytes == (name == "warp_counters_pool" ? 128 + 64 : 96) + 16,
+                "the records buffer has no room for the shared warp's counters");
+        require(!out->warp_counters_cleared, "a new records buffer's counters count as cleared");
+        require(records_usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "the counters cannot be copied out of the records");
+        require(out->payload_bytes == 44, "the shared warp changed the payload buffer");
     } else if (name == "invalid_program") {
         p.fallback_record_words = 0;
         require(!fallback_buffers_of(p, out), "invalid program was accepted");
@@ -155,6 +188,44 @@ static void run(const std::string& name) {
         Program next;
         require(fallback_buffers_of(next, out) && out && out->records_address, "another program inherited failure");
         require(live.size() == 2 && destroy_calls == 1, "another program's buffers were freed or leaked");
+    } else if (name == "payload_growth_keeps_records") {
+        // ((11-21, the performance audit's MEM-154) the records are the same size for every program: a program whose
+        // payloads need more takes a bigger payload buffer, and the records the thread has already)
+        require(fallback_buffers_of(p, out) && out && out->payload_bytes == 44 && create_calls == 2, "first program's pair");
+        const VkBuffer records = out->records;
+        const uint64_t records_address = out->records_address;
+        Program bigger;
+        bigger.fallback_payload_words = 8;
+        require(fallback_buffers_of(bigger, out) && out && out->payload_bytes == 116, "a bigger payload was not made");
+        require(out->records == records && out->records_address == records_address && create_calls == 3 && live.size() == 3,
+                "a bigger payload made another records buffer");
+        const auto calls = create_calls;
+        require(fallback_buffers_of(p, out) && out->payload_bytes == 116 && create_calls == calls, "the smaller program made more");
+        require(destroy_calls == 0, "a growth destroyed a buffer");
+    } else if (name == "shared_records_payload_failure") {
+        // ((11-21, MEM-154) a growth that shares the records and then cannot make its payload: its create fails, and on
+        // the next try its address comes back 0. The shared records must stay, and the pair before must still serve)
+        require(fallback_buffers_of(p, out) && out && create_calls == 2 && address_calls == 2, "first program's pair");
+        const VkBuffer records = out->records;
+        const uint64_t payload_bytes = out->payload_bytes;
+        const auto still_usable = [&](const char* why) {
+            const auto calls = create_calls;
+            require(live.contains(records), why);
+            require(fallback_buffers_of(p, out) && out->records == records && out->payload_bytes == payload_bytes &&
+                    create_calls == calls, why);
+        };
+        Program bigger;
+        bigger.fallback_payload_words = 8;
+        fail_create = 3;
+        require(!fallback_buffers_of(bigger, out), "a failed grown payload was accepted");
+        require(destroy_calls == 0 && live.size() == 2, "a failed grown payload destroyed something");
+        still_usable("the shared records went with a payload that could not be made");
+        zero_address = address_calls + 1;
+        require(!fallback_buffers_of(bigger, out), "a grown payload with no address was accepted");
+        require(destroy_calls == 1 && live.size() == 2, "a grown payload with no address was not the one buffer destroyed");
+        still_usable("the shared records went with a payload that had no address");
+        require(fallback_buffers_of(bigger, out) && out->records == records && out->payload_bytes == 116 && live.size() == 3,
+                "the growth did not succeed once it could");
     } else throw std::runtime_error("unknown authored case");
 }
 int main(int argc, char** argv) {

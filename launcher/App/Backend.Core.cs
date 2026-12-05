@@ -21,6 +21,13 @@ public sealed partial class Backend
 
     // the working screen
     CancellationTokenSource? workCts;
+    // ((Triforce, 11-26) 1 from the click that starts a build, a rebuild or an update until it ends: each command runs on a
+    // worker of its own, so a double click (or Enter held on Build the game) started two builds into one folder, and Stop
+    // reached only one. Taken with TakeWork, before anything else is done)
+    int workBusy;
+    bool TakeWork() => Interlocked.CompareExchange(ref workBusy, 1, 0) == 0;
+    void FreeWork() => Interlocked.Exchange(ref workBusy, 0);
+    int playStarting;
     BuildRunner? runner;
     string? workKind;            // "build" | "update"
     Func<Task>? retry;
@@ -48,6 +55,13 @@ public sealed partial class Backend
         OnAsync("retry", _ => retry != null ? retry() : Task.CompletedTask);
         On("workback", _ => { StopWork(); Go(workKind == "update" ? "home" : "reveal"); });
         On("play", _ => Play());
+        // ((Triforce, 11-30) Play's question when the mods' code patches wait for a build: PlayOne)
+        On("play.mods", m =>
+        {
+            var id = (string?)m["id"];
+            if (id == "build") StartRebuild();
+            else if (id == "anyway") { playModsAnyway = true; Play(); }
+        });
         On("playold", _ => Play());
         On("showgame", _ => ShowGame());
         OnAsync("update", _ => UpdateNow(start.Args.UpdateFolder));
@@ -72,13 +86,14 @@ public sealed partial class Backend
                     var d = new Dlss(ctx);
                     if (d.Chosen) { d.TurnOff(); SendReveal(); break; }
                     Ask("NVIDIA DLSS", "<p>" + H(d.LicenseText).Replace("\n\n", "</p><p>").Replace("\n", "<br>") + "</p>", "dlssanswer",
-                        new[] { ("no", "Leave it out", false), ("yes", Dlss.AcceptLabel, true) });
+                        new[] { ("no", "Leave it out", false), ("yes", Dlss.AcceptLabel, true) }, AskKey(ref dlssKey));
                     break;
             }
         });
-        On("lang", m => { if ((string?)m["id"] is { } code) { ctx.Settings.Language = code; SendReveal(); } });
-        On("dlssanswer", m => { if ((string?)m["id"] == "yes") new Dlss(ctx).Accept(); SendReveal(); });
-        On("screen", _ => { });
+        // (only a language the game has: the code goes to the registry or builder.ini, which other programs read)
+        On("lang", m => { if (Languages.Find((string?)m["id"]) is { } l) { ctx.Settings.Language = l.Code; SendReveal(); } });
+        On("dlssanswer", m => { if ((string?)m["id"] == "yes" && Answered(ref dlssKey, m)) new Dlss(ctx).Accept(); SendReveal(); });
+        On("screen", m => { pageScreen = (string?)m["s"]; });
         On("open", m => OpenThing((string?)m["arg"] ?? ""));
         On("report", _ => Copy(Report.ForBuild(ctx, lastResult, runner?.Details ?? "", new Tools(ctx).InstalledVersion, lastFailure)));
         On("sound", m =>
@@ -94,6 +109,7 @@ public sealed partial class Backend
         On("uninstallanswer", m =>
         {
             if ((string?)m["id"] != "yes") { host.Close(); return; }
+            if (!Answered(ref uninstallKey, m)) return;
             new Uninstaller(ctx).Run();
             host.Close();
         });
@@ -123,7 +139,7 @@ public sealed partial class Backend
         {
             var plan = new Uninstaller(ctx).Describe();
             Ask("Uninstall Triforce?", "<p><b>Removes</b> " + H(string.Join(", ", plan.Removes)) + "</p><p><b>Keeps</b> " + H(string.Join(", ", plan.Keeps)) + "</p>",
-                "uninstallanswer", new[] { ("no", "Keep it", false), ("yes", "Uninstall", true) });
+                "uninstallanswer", new[] { ("no", "Keep it", false), ("yes", "Uninstall", true) }, AskKey(ref uninstallKey));
             return;
         }
         var game = GameDir;
@@ -173,6 +189,12 @@ public sealed partial class Backend
             Ask(workKind == "update" ? "Close Triforce and stop the update?" : "Close Triforce and stop the build?",
                 "<p>What is done so far is kept: next time it carries on from where it stopped.</p>", "closeanswer",
                 new[] { ("no", "Keep going", true), ("yes", "Stop and close", false) });
+        // ((Triforce, 11-25) a randomizer seed being made, or OOTRR being downloaded: asked too. A seed stopped part way is
+        // never one the game reads: it is built under a hidden name and named only when whole)
+        else if (randoCts != null || randoToolBusy)
+            Ask(randoCts != null ? "Close Triforce and stop the seed?" : "Close Triforce and stop the randomizer's download?",
+                randoCts != null ? "<p>The seed being made is not kept. Make it again any time.</p>" : "<p>It goes on from where it stopped next time.</p>", "closeanswer",
+                new[] { ("no", "Keep going", true), ("yes", "Stop and close", false) });
         else host.Close();
     }
 
@@ -180,6 +202,7 @@ public sealed partial class Backend
     {
         try { workCts?.Cancel(); } catch { }
         try { runner?.Stop(); } catch { }
+        try { randoCts?.Cancel(); } catch { }   // (a seed being made: OOTRR is ended, its half-made folder taken away)
     }
 
     // ---------------- first run: the game handed over ----------------
@@ -252,6 +275,13 @@ public sealed partial class Backend
     async Task BuildFirst()
     {
         if (source == null) { Go("welcome"); return; }
+        if (!TakeWork()) { Go("work"); return; }
+        try { await BuildFirstOne(); }
+        finally { FreeWork(); }
+    }
+
+    async Task BuildFirstOne()
+    {
         var space = new GameIntake(ctx).Space(outFolder!);
         if (space.TooLittle) { Toast("Not enough room on " + H(space.Disk) + ": the build needs " + (space.NeedWhileBuilding >> 30) + " GB free.", "error"); return; }
         retry = BuildFirst;
@@ -281,20 +311,24 @@ public sealed partial class Backend
     {
         var g = GameDir;
         if (g == null) { Go("welcome"); return; }
-        if (workCts != null) { Go("work"); return; }
+        if (!TakeWork()) { Go("work"); return; }
         _ = Guarded("rebuild", async () =>
         {
-            retry = () => { StartRebuild(); return Task.CompletedTask; };
-            workKind = "update";
-            using var cts = workCts = new CancellationTokenSource();
             try
             {
-                await EnsureTools(cts.Token);
-                await RunBuild(BuildRequest.Update(g), cts.Token);
+                retry = () => { StartRebuild(); return Task.CompletedTask; };
+                workKind = "update";
+                using var cts = workCts = new CancellationTokenSource();
+                try
+                {
+                    await EnsureTools(cts.Token);
+                    await RunBuild(BuildRequest.Update(g), cts.Token);
+                }
+                catch (OperationCanceledException) { WorkStopped(); }
+                catch (Exception e) { WorkFailed("The build stopped", Failure.Of(e, false).Note, e); }
+                finally { workCts = null; }
             }
-            catch (OperationCanceledException) { WorkStopped(); }
-            catch (Exception e) { WorkFailed("The build stopped", Failure.Of(e, false).Note, e); }
-            finally { workCts = null; }
+            finally { FreeWork(); }
         });
     }
 
@@ -328,15 +362,21 @@ public sealed partial class Backend
         r.Line += l => { lock (logOut) logOut.AppendLine(l); };
         var last = DateTime.MinValue;
         var eb = req.IsUpdate ? (release != null && workKind == "update" ? "Updating to " + release.Tag : "Building your game again") : "Building your game";
+        // (the lines come on two threads, the tick on a third: one at a time)
+        var pushGate = new object();
+        var ticking = true;
         void Push(bool force = false)
         {
-            if (!force && (DateTime.UtcNow - last).TotalMilliseconds < 250) return;
-            last = DateTime.UtcNow;
-            var e = r.Estimate ?? est;
-            var left = BuildClock.Remaining(e, r.Tracker);
-            WorkScreen(eb, BuildClock.LeftText(left), 0.08 + 0.92 * Fraction(e, r.Tracker), Steps(null, (e, r.Tracker)),
-                "Keep this window open; you can minimize it. You get a notice when the game is ready.", true,
-                req.IsUpdate ? null : new[] { ("Your game", "done"), ("Build", "now"), ("Play", "") });
+            lock (pushGate)
+            {
+                if (!force && (DateTime.UtcNow - last).TotalMilliseconds < 250) return;
+                last = DateTime.UtcNow;
+                var e = r.Estimate ?? est;
+                var left = BuildClock.Remaining(e, r.Tracker);
+                WorkScreen(eb, BuildClock.LeftText(left), 0.08 + 0.92 * Fraction(e, r.Tracker), Steps(null, (e, r.Tracker)),
+                    "Keep this window open; you can minimize it. You get a notice when the game is ready.", true,
+                    req.IsUpdate ? null : new[] { ("Your game", "done"), ("Build", "now"), ("Play", "") });
+            }
         }
         r.Event += _ => Push();
         r.StageChanged += (_, _) => Push(true);
@@ -344,7 +384,15 @@ public sealed partial class Backend
         Go("work");
         using var reg = token.Register(() => r.Stop());
         lastFailure = null;
-        var res = lastResult = await r.RunAsync(req, token);
+        // (a step can take minutes with no line: the time left counts down, or holds, every second all the same)
+        var tick = new Timer(_ => { lock (pushGate) if (ticking) Push(); }, null, 1000, 1000);
+        BuildResult res;
+        try { res = lastResult = await r.RunAsync(req, token); }
+        finally
+        {
+            lock (pushGate) ticking = false;
+            tick.Dispose();
+        }
         Push(true);
         FlushLog();
         logTimer?.Dispose(); logTimer = null;
@@ -472,7 +520,13 @@ public sealed partial class Backend
     // ---------------- update ----------------
     async Task UpdateNow(string? folder)
     {
-        if (workCts != null) { Go("work"); return; }
+        if (!TakeWork()) { Go("work"); return; }
+        try { await UpdateNowOne(folder); }
+        finally { FreeWork(); }
+    }
+
+    async Task UpdateNowOne(string? folder)
+    {
         if (release == null) await CheckRelease();
         if (release == null) { Toast("Could not reach the update server. You can still play.", "error"); return; }
         var rel = release;
@@ -556,6 +610,9 @@ public sealed partial class Backend
                  : new JsonObject { ["text"] = release != null ? "Up to date · " + built?.TrimStart('v') : built?.TrimStart('v') ?? "", ["dot"] = "" };
         }
         if (running) { home["button"] = "Running"; home["off"] = true; pill = new JsonObject { ["text"] = "Playing", ["dot"] = "blue" }; }
+        // ((Triforce, 11-25) a randomizer seed that is on, said where Play is, whatever else the screen says: a save of the
+        // plain game does not match it)
+        if (g != null && RandoSeedOn(g) is { } seed) links.Add(new JsonObject { ["html"] = "<b>&#9670; Randomizer seed " + H(seed) + "</b> is on", ["act"] = "go:rando" });
         home["links"] = links;
         if (release?.NewIn is { Count: > 0 } ni)
         {
@@ -586,12 +643,34 @@ public sealed partial class Backend
     }
 
     // ---------------- Play ----------------
+    bool playModsAnyway;   // ((Triforce, 11-30) "Play anyway" once this session: Play does not ask about the mods' build again
     void Play()
+    {
+        // ((Triforce, 11-26) one start at a time: two clicks on Play started two games before the first was seen running)
+        if (Interlocked.CompareExchange(ref playStarting, 1, 0) != 0) return;
+        try { PlayOne(); }
+        finally { Interlocked.Exchange(ref playStarting, 0); }
+    }
+
+    void PlayOne()
     {
         var g = GameDir;
         if (g == null) { Go("welcome"); return; }
+        if (Volatile.Read(ref workBusy) != 0) { Go("work"); return; }   // (a build or an update is writing the game folder)
         var game = new Game(ctx);
         if (game.IsRunning(g)) { Go("playing"); ShowGame(); return; }
+        // ((Triforce, 11-30) #bug-tracker: crashes at the start or the first load (guest 0x1, 0x10 writes) whose logs say "mods: N code
+        // patches wait for a build": a mod with code patches was added, removed or switched since the game was built, so its game files
+        // and the code built in no longer match. The Mods page said so; Play did not. Asked once a session: Build now, or Play anyway)
+        if (!playModsAnyway && SafeNeedsRebuild(g))
+        {
+            Ask("Your mods need a build",
+                "<p>A mod with code patches was added, removed or switched on or off since the game was built. Until the game is built " +
+                "again its code and that mod's files don't match, and the game can crash at the start or when a save loads.</p>" +
+                "<p>Building again takes <b>" + H(RebuildTime()) + "</b>. Your saves and mods stay.</p>",
+                "play.mods", new[] { ("anyway", "Play anyway", false), ("build", "Build now", true) });
+            return;
+        }
         gameProc = game.Play(g);
         if (gameProc == null) { Toast("The game would not start. Settings, Build the game again, repairs a broken game folder.", "error"); return; }
         Log.Write("play " + g);
@@ -629,6 +708,19 @@ public sealed partial class Backend
     [System.Runtime.InteropServices.DllImport("user32")] static extern bool SetForegroundWindow(IntPtr h);
     [System.Runtime.InteropServices.DllImport("user32")] static extern bool ShowWindow(IntPtr h, int c);
 
+    // ---------------- answers ----------------
+    // ((Triforce, 11-26) the questions whose yes cannot be undone (uninstall, the NVIDIA licence) carry a key of their own, made
+    // when they are asked and good once: a 'yes' the page sends without the question shown (a script that got into the page)
+    // does nothing. As saves.confirm does)
+    string? uninstallKey, dlssKey;
+    static string AskKey(ref string? slot) => slot = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+    static bool Answered(ref string? slot, JsonNode m)
+    {
+        var want = Interlocked.Exchange(ref slot, null);
+        var got = m["ctx"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        return want != null && got == want;
+    }
+
     // ---------------- links ----------------
     void OpenThing(string what)
     {
@@ -636,9 +728,11 @@ public sealed partial class Backend
         {
             "help" => BuildInfo.Home,
             "changes" => release?.PageUrl ?? BuildInfo.Home,
+            "linkle" => Linkle.Page,
             _ => what.StartsWith("https://", StringComparison.Ordinal) ? what : null,
         };
-        if (url != null) { try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { } return; }
+        // (through OpenLink: https only, whatever the release feed or the page says; a test run opens nothing)
+        if (url != null) { OpenLink(url); return; }
         var folder = what switch
         {
             "game" => GameDir,

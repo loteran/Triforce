@@ -1,6 +1,8 @@
 /* Guest memory map: the system region (our own objects), the heap, address regions.
    The whole 4 GB window is committed up front (hos_main.c), so "mapping" here is only bookkeeping and zeroing. */
 #include "hos.h"
+#include "heap_commit.h"   /* ((Triforce, 11-21, MEM-09) the heap committed as it is touched) */
+#include "stall_host.h"   /* ((Triforce, 11-22, OS-51) the host's part of a long frame, counted where it is spent) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,12 @@ void hos_mem_init(uint64_t image_end) {
     hos_program_size = image_end - hos_image_base;
     hos_commit(HOS_SYSTEM_BASE, HOS_SYSTEM_END - HOS_SYSTEM_BASE);
     hos_mem_census_start();   /* (Triforce: the census line and the give-back, mkw_glue.c) */
+#if defined(_WIN32)
+    {   /* ((Triforce, 12-01) the page file against the game's peak, a warning when it is too small: mkw_glue.c) */
+        void hos_pagefile_check(void);
+        hos_pagefile_check();
+    }
+#endif
     low_hole[0][0] = 0x00100000ULL, low_hole[0][1] = HOS_SYSTEM_BASE;
     low_hole[1][0] = (image_end + 0xFFFFFULL) & ~0xFFFFFULL, low_hole[1][1] = HOS_HEAP_BASE;
     /* Retail Switch gives an application 3285 MB. HOS_MEMORY_MB overrides it: TOTK sizes its heap from this
@@ -79,6 +87,25 @@ void hos_mem_init(uint64_t image_end) {
 }
 
 uint64_t hos_region_floor(void) { return region_floor; }
+
+/* (Triforce, the control bridge: host/control.c, HOS_CONTROL_MEM) Whether [addr, addr + size) is wholly inside memory the
+   runtime has handed out for the game: the image, the system region in use (our own objects), the heap, or an address
+   region (not one being freed). A read or write outside it is refused, never faulted. The classes it may fall in (0 none): */
+enum { HOS_MEM_IMAGE = 1, HOS_MEM_SYSTEM, HOS_MEM_HEAP, HOS_MEM_REGION };
+int hos_mem_region(uint64_t addr, uint64_t size) {
+    uint64_t end;
+    if (!size || __builtin_add_overflow(addr, size, &end) || !hos_guest_range(addr, size)) return 0;   /* (the window first) */
+    if (addr >= hos_image_base && end <= hos_image_end) return HOS_MEM_IMAGE;
+    int cls = 0;
+    LOCK();
+    if (addr >= HOS_SYSTEM_BASE && end <= sys_next) cls = HOS_MEM_SYSTEM;
+    else if (addr >= HOS_HEAP_BASE && end <= HOS_HEAP_BASE + hos_heap_size) cls = HOS_MEM_HEAP;
+    else
+        for (int i = 0; i < nregions && !cls; i++)
+            if (!regions[i].freeing && addr >= regions[i].addr && end <= regions[i].addr + regions[i].size) cls = HOS_MEM_REGION;
+    UNLOCK();
+    return cls;
+}
 
 uint64_t hos_sys_alloc(uint64_t size, uint64_t align) {
     LOCK();
@@ -166,6 +193,94 @@ static void pages_mark_used_locked(uint64_t addr, uint64_t size) {
     for (uint64_t p = addr >> 12; p < (addr + size + 0xFFF) >> 12 && p < (1ULL << 20); p++) pages_used[p >> 6] |= 1ULL << (p & 63);
 }
 
+/* ((Triforce, 11-22, the performance audit's MEM-13) HOS_MEM_ZERO_MARK=1: hos_guest_fill (hos.h) marks what it fills as
+   written. Read once, off unless set */
+int hos_mem_zero_mark(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_MEM_ZERO_MARK");
+        const int v = e && *e && atoi(e) != 0;
+        if (v) hos_log("mem: freed pages zeroed under an import are marked written for the renderer (HOS_MEM_ZERO_MARK=1)");
+        on = v;
+    }
+    return on;
+}
+
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* ((Triforce, 12-03) HOS_DISCARD_FREED: whether the pages the game frees are discarded (DiscardVirtualMemory) now. A discard keeps
+   the commit as it was and only lets Windows take the RAM back sooner, so it buys something only while RAM is short; and it is a
+   kernel call on the game's freeing thread, which holds its virtual core through it. His desktop copy (32 GB, 7 GB free): 12 to 15
+   ms a call there (the lab, same PC, save and build: 0.1-0.2 ms), the Resource Memory thread's frees in a row, a game thread
+   waiting 101-177 ms for that core, frames of 50-121 ms in play. What a session discards is small (335-412 MB of his runs).
+   Unset: discarded only while the PC is short of memory (under 3 GB of RAM or of commit left, until both are past 4 GB: as
+   mem_short_now's rule below), asked at most every 250 ms; the pages stay the game's, committed and as they were, until it takes
+   them again. =1: always, as before; =0: never (as HOS_KEEP_FREED_PAGES) */
+static int discard_freed_now(void) {
+    static volatile LONG mode = -2, was = 0;
+    static volatile LONGLONG asked_ms;
+    if (mode == -2) {
+        const char *e = getenv("HOS_DISCARD_FREED");
+        const LONG m = e && *e ? (atoi(e) != 0 ? 1 : 0) : -1;
+        if (InterlockedCompareExchange(&mode, m, -2) == -2)
+            hos_log("mem: the pages the game frees are discarded %s (HOS_DISCARD_FREED=1: always, as before; =0: never)",
+                    m == 1 ? "always" : m == 0 ? "never" : "only while the PC is short of memory (under 3 GB of RAM or of commit left, until both are past 4 GB)");
+    }
+    if (mode >= 0) return mode;
+    const LONGLONG now = (LONGLONG)GetTickCount64();
+    if (now - asked_ms >= 250) {
+        asked_ms = now;
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof ms;
+        if (!GlobalMemoryStatusEx(&ms)) return 1;
+        const unsigned long long left = ms.ullAvailPhys < ms.ullAvailPageFile ? ms.ullAvailPhys : ms.ullAvailPageFile;
+        const LONG s = left < (was ? (4ULL << 30) : (3ULL << 30));
+        if (InterlockedExchange(&was, s) != s) {
+            static volatile LONG told;
+            if (InterlockedIncrement(&told) <= 20)
+                hos_log("mem: the pages the game frees are %s", s ? "discarded again: the PC is short of memory" : "kept: memory to spare");
+        }
+    }
+    return was;
+}
+#endif
+/* (Triforce, 11-22, the performance audit's OS-40, after Source A's) Whether a thread keeps its virtual core while it
+   discards. A discard is milliseconds in the kernel for a region of some MB, and before it the lazy write-back's pages
+   there are paid and pages a GPU import holds are zeroed; all the while the thread runs no guest code and the game
+   threads allowed only on its core wait. Source A gives the core up before a freed region's discard and takes it back
+   once, after the region is unlisted: at its Market the core waits of 50 ms and more went from 287 to 19 (275 of them
+   loader threads'), the longest from 177 to 45 ms, with the frames unchanged; the freeing thread once waited 124 ms for
+   its core back, in a load.
+   HOS_DISCARD_KEEP_CORE, read once:
+   - not set: as before. The core is given up for the discard's own kernel call, and only with the limit on
+     (HOS_MEM_LIMIT), where that was measured; hos_region_free itself gives nothing up;
+   - 0: Source A's. hos_region_free gives the core up before the whole of its discard (the write-back's payment and the
+     import's zero-fill too) and takes it back once the region is unlisted, never under the regions' lock; the discard's
+     own call gives it up as well, limit or not, which is what FreeMemoryPages' discard then has (under a region's
+     give-up it finds the core gone already and does nothing);
+   - 1 (any other number): the core kept through every discard, with the limit too.
+   Not the default: it reverses the choice made here to stay on upstream's path without the limit, it changes when a game
+   thread waits, and it was not measured here */
+enum { DISCARD_CORE_AS_BEFORE, DISCARD_CORE_GIVEN_UP, DISCARD_CORE_KEPT };
+static int discard_core_rule(const char *env) {
+    if (!env || !*env) return DISCARD_CORE_AS_BEFORE;
+    return atoi(env) != 0 ? DISCARD_CORE_KEPT : DISCARD_CORE_GIVEN_UP;
+}
+/* (a freed region's give-up around its whole discard; and the discard call's own) */
+static int discard_core_region_away(int mode) { return mode == DISCARD_CORE_GIVEN_UP; }
+static int discard_core_call_away(int mode, int limit_on) {
+    return mode == DISCARD_CORE_GIVEN_UP || (mode == DISCARD_CORE_AS_BEFORE && limit_on);
+}
+static int discard_core(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        mode = discard_core_rule(getenv("HOS_DISCARD_KEEP_CORE"));
+        if (mode != DISCARD_CORE_AS_BEFORE)
+            hos_log("mem: a thread %s while it discards freed memory (HOS_DISCARD_KEEP_CORE)",
+                    mode == DISCARD_CORE_GIVEN_UP ? "gives its virtual core up for the whole of a freed region's discard" : "keeps its virtual core");
+    }
+    return mode;
+}
+
 static void discard_pages(uint64_t addr, uint64_t size) {
     if (!hos_guest_range(addr, size)) return;   /* (hookshot: guest pages only; Linux's discard zeroes what it is given) */
     const uint64_t lo = (addr + 0xFFF) & ~0xFFFULL, hi = (addr + size) & ~0xFFFULL;
@@ -181,16 +296,21 @@ static void discard_pages(uint64_t addr, uint64_t size) {
        (QueryMemoryInfo above), with the game's frames waiting on it (Hyrule Field 34 fps, Castle Town 15). Zeroed: the pages
        read as zero, as freed pages; the census keeps them for the give-back once no import holds them) */
     extern int rx_guest_imported(uint64_t lo, uint64_t hi);
+    const int64_t stall0 = stall_host_begin();   /* ((Triforce, OS-51) the host's part of a long frame: stall_host.h) */
     {
         const int io = hos_guest_io_begin(GP(lo), hi - lo);
         const int held = rx_guest_imported(lo, hi);
-        if (held) memset(GP(lo), 0, (size_t)(hi - lo)), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);
+        if (held) hos_guest_fill(lo, 0, hi - lo), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);   /* ((Triforce, 11-22, MEM-13) marked with HOS_MEM_ZERO_MARK=1) */
         hos_guest_io_end(io);
-        if (held) return;   /* (lab tour: 5.2 GB zeroed in 0.47 s in all) */
+        if (held) {   /* (lab tour: 5.2 GB zeroed in 0.47 s in all) */
+            stall_host_end(STALL_HOST_ZERO, stall0, hi - lo);
+            return;
+        }
     }
     /* (Triforce, the census: let go and still committed. Not the large pages above, left as they were, nor Linux's below,
        noted zeroed or decommitted there) */
     hos_mem_note(HOS_MEM_DISCARDED, lo, hi - lo);
+    if (!discard_freed_now()) return;   /* ((Triforce, 12-03) RAM to spare: kept as they are (HOS_DISCARD_FREED, above) */
     typedef DWORD(WINAPI * DiscardFn)(PVOID, SIZE_T);
     static DiscardFn discard;
     static int looked;
@@ -203,9 +323,11 @@ static void discard_pages(uint64_t addr, uint64_t size) {
        in which the thread runs no guest code and cannot see a better thread's ask for its core (hos_thread.c vc_kick). Held to
        its memory (HOS_MEM_LIMIT) the game frees regions by the hundred while an area loads, on its Resource Memory thread.
        Only with the limit on, where it was measured: without it the game frees few regions and the path is upstream's) */
-    const int away = hos_mem_limit() ? hos_vcore_away() : 0;
+    /* ((Triforce, 11-22, OS-40) HOS_DISCARD_KEEP_CORE: 0 gives it up without the limit too, 1 never: discard_core above) */
+    const int away = discard_core_call_away(discard_core(), hos_mem_limit() != 0) ? hos_vcore_away() : 0;
     if (!discard || discard(GP(lo), (SIZE_T)(hi - lo)) != ERROR_SUCCESS)
         VirtualAlloc(GP(lo), (SIZE_T)(hi - lo), MEM_RESET, PAGE_READWRITE);
+    stall_host_end(STALL_HOST_DISCARD, stall0, hi - lo);   /* ((Triforce, OS-51) with its write-back wait, not the wait for the core) */
     if (away) hos_vcore_back();
     hos_guest_io_end(io);
 #elif !defined(__EMSCRIPTEN__)
@@ -213,15 +335,32 @@ static void discard_pages(uint64_t addr, uint64_t size) {
     extern int rx_guest_imported(uint64_t lo, uint64_t hi);
     /* (pages a dma-buf import holds stay where they are, zeroed: a hole punched under one would leave the GPU on
        the old pages and the game on new ones) */
-    if (rx_guest_imported(lo, hi)) memset(GP(lo), 0, (size_t)(hi - lo)), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);
+    if (rx_guest_imported(lo, hi)) hos_guest_fill(lo, 0, hi - lo), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);   /* ((Triforce, 11-22, MEM-13) as above) */
     else hos_posix_guest_discard(GP(lo), (size_t)(hi - lo)), hos_mem_note(HOS_MEM_DECOMMITTED, lo, hi - lo);
 #endif
 }
 
 static int64_t region_frees_bare;   /* ((Triforce) regions freed without a discard: hos_region_discard_needed; the refusal line's) */
+/* ((Triforce, 11-22, OS-40) the frees that gave their core up for the discard (HOS_DISCARD_KEEP_CORE=0), and how long the
+   longest waited for its core back; a line every 1,000) */
+static int64_t region_frees_away, region_back_longest_ns;
+/* ((Triforce) for host/prompts.c's live part: where the game keeps its resources) the address regions held (hos_region_alloc's
+   and the game's own; not one being freed), at most cap of them into out ({start, end}); how many there are */
+int hos_regions(uint64_t (*out)[2], int cap) {
+    LOCK();
+    int n = 0;
+    for (int i = 0; i < nregions; i++) {
+        if (regions[i].freeing) continue;
+        if (n < cap) out[n][0] = regions[i].addr, out[n][1] = regions[i].addr + regions[i].size;
+        n++;
+    }
+    UNLOCK();
+    return n;
+}
+
 void hos_region_free(uint64_t addr) {
     uint64_t freed_size = 0;
-    int game = 0;
+    int game = 0, away = 0;
     LOCK();
     for (int i = 0; i < nregions; i++) {
         if (regions[i].addr == addr && !regions[i].freeing) {
@@ -244,6 +383,9 @@ void hos_region_free(uint64_t addr) {
        region is discarded, as upstream does) */
     const uint64_t game_pages = addr + freed_size <= GC_SPACE ? gc_count(&census, GC_GAME, addr, addr + freed_size) : ~0ULL;
     if (hos_region_discard_needed(game && hos_mem_limit(), hos_mem_census_on(), game_pages)) {
+        /* ((Triforce, 11-22, OS-40) HOS_DISCARD_KEEP_CORE=0: the core given up from here, with the region still listed and
+           marked, and taken back below once it is unlisted. A bare free, which makes no kernel call, keeps it) */
+        if (discard_core_region_away(discard_core())) away = hos_vcore_away();
         discard_pages(addr, freed_size);
     } else {
         hos_mem_note(HOS_MEM_DISCARDED, addr, freed_size);
@@ -258,6 +400,20 @@ void hos_region_free(uint64_t addr) {
         }
     }
     UNLOCK();
+    /* ((Triforce, 11-22, OS-40) the core back, after the lock is let go: a thread that queued for its core with the lock
+       held could wait on one that holds a core and waits for the lock) */
+    if (away) {
+        const int64_t t0 = hos_now_ns();
+        hos_vcore_back();
+        const int64_t waited = hos_now_ns() - t0;
+        int64_t longest = __atomic_load_n(&region_back_longest_ns, __ATOMIC_RELAXED);
+        while (waited > longest &&
+               !__atomic_compare_exchange_n(&region_back_longest_ns, &longest, waited, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        const int64_t n = __atomic_add_fetch(&region_frees_away, 1, __ATOMIC_RELAXED);
+        if (n % 1000 == 0)
+            hos_log("mem: %lld freed regions discarded with the thread's virtual core given up; the longest waited %.1f ms for it "
+                    "back (HOS_DISCARD_KEEP_CORE)", (long long)n, __atomic_exchange_n(&region_back_longest_ns, 0, __ATOMIC_RELAXED) / 1e6);
+    }
 }
 
 /* ---- nn::os memory -------------------------------------------------------------------------------------- */
@@ -299,7 +455,24 @@ HLE(_ZN2nn2os17SetMemoryHeapSizeEm) {
         for (uint64_t a = HOS_HEAP_BASE + hos_heap_size; a < HOS_HEAP_BASE + size; a += 4096) *(volatile uint8_t *)GP(a) = 0;
         hos_log("heap: %llu MB prefaulted in %.0f ms", (unsigned long long)((size - hos_heap_size) >> 20), (hos_now_ns() - t0) / 1e6);
     }
-    if (size > hos_heap_size) hos_commit(HOS_HEAP_BASE + hos_heap_size, size - hos_heap_size);
+    /* ((Triforce, 11-21, the performance audit's MEM-09, after Source A's) Windows: the heap is left reserved and committed
+       as it is touched (mkw_glue.c commit_on_touch), not all at once: the game asks for ~6.9 GB and touches a part of it, and
+       committed, all of it counted against RAM plus the page file. heap_commit.h has the rule and what it needed first.
+       HOS_HEAP_COMMIT=1: whole, as before; and in large pages (HOS_LARGE_PAGES), reserved committed) */
+    {
+        extern uint64_t hos_large_hi;
+#if defined(_WIN32)
+        const int windows = 1;
+#else
+        const int windows = 0;
+#endif
+        const int whole = heap_commit_whole(getenv("HOS_HEAP_COMMIT"), hos_large_hi != 0, windows);
+        if (size > hos_heap_size && whole) hos_commit(HOS_HEAP_BASE + hos_heap_size, size - hos_heap_size);
+        if (size > hos_heap_size && !whole) {
+            hos_heap_on_touch = 1;   /* (the kernel calls on guest memory touch their buffers first: hos_guest_touch) */
+            hos_log("heap: left reserved, committed as it is touched (HOS_HEAP_COMMIT=1: all of it now, as before)");
+        }
+    }
     hos_heap_size = size;
     hos_log("heap: %llu MB at %#llx", (unsigned long long)(size >> 20), (unsigned long long)HOS_HEAP_BASE);
     RET(0);
@@ -433,9 +606,11 @@ HLE(_ZN2nn2os15FreeMemoryPagesEmm) {
            still maps them, and decommitted pages under an import faulted the device. Read as zero, as freed pages) */
         extern int rx_guest_imported(uint64_t lo, uint64_t hi);
         /* (Triforce: zeroed or decommitted: the lazy write-back's pages there first, rx_backend.c) */
+        const int64_t stall0 = hi > lo ? stall_host_begin() : 0;   /* ((Triforce, OS-51) the host's part of a long frame) */
         const int io = hi > lo ? hos_guest_io_begin(GP(lo), hi - lo) : 0;
         /* ((Triforce) the census: zeroed pages stay committed, kept for the give-back once no import holds them) */
-        if (hi > lo && rx_guest_imported(lo, hi)) memset(GP(lo), 0, (size_t)(hi - lo)), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);
+        /* ((Triforce, 11-22, MEM-13) hos_guest_fill: the zeros marked written with HOS_MEM_ZERO_MARK=1) */
+        if (hi > lo && rx_guest_imported(lo, hi)) hos_guest_fill(lo, 0, hi - lo), hos_mem_note(HOS_MEM_ZEROED, lo, hi - lo);
 #if defined(_WIN32)
         else if (hi > lo) VirtualFree(GP(lo), (SIZE_T)(hi - lo), MEM_DECOMMIT), hos_mem_note(HOS_MEM_DECOMMITTED, lo, hi - lo);
 #else
@@ -446,6 +621,7 @@ HLE(_ZN2nn2os15FreeMemoryPagesEmm) {
         }
 #endif
         hos_guest_io_end(io);
+        stall_host_end(STALL_HOST_DECOMMIT, stall0, hi > lo ? hi - lo : 0);
         RET(0);
         return;
     }
@@ -717,6 +893,296 @@ static int census_release(uint64_t lo, uint64_t hi) {
     CENSUS_UNLOCK();
     return ok;
 }
+/* ---- ((Triforce, 12-01) The zero pages of freed imports given back (HOS_MEM_ZERO_BACK, on; =0 off) -----------------------------
+   An import (gpu/vk/vk_memory.cpp import_pool) commits its whole range and reads every page of it first, also the pages the game
+   never had: its GPU pools lie in the heap (committed as it is touched) and in regions, and an import takes 4 to 16 MB chunks and
+   whole pools around what a binding or a texture needs. After the import went those pages stayed committed, zeros, in RAM until
+   Windows trimmed them and in the commit charge for good: in the 12-01 lab runs the game's window held 9.3-9.8 GB committed
+   where the game had been handed ~5.0-5.2 GB (the census line's "handed out"), on a tour 25 GB of commit at the peak, past what a
+   16 GB PC with its page file can give (#bug-tracker: crashes and stutter on 16 GB PCs).
+   Here the census's thread takes the freed ranges from the renderer (rx_freed_ranges) and, a MB at a time with the renderer's
+   import locks held (rx_guest_release: no import holds the MB, none can start meanwhile), gives back each 64 KB block that is
+   committed read-write and all zeros. A zero page given back is the same page to the game: its next touch commits it again,
+   zeroed (mkw_glue.c commit_on_touch), whoever had been handed it. The race with the game's own writes:
+     - the block is read first without any lock (most blocks with data end there);
+     - then marked busy (zero_busy_lo/hi), made read-only, read again, and decommitted only if still all zeros, else made
+       read-write again. A write after the read-only flip faults: commit_on_touch waits until the block is no longer busy and
+       has the write tried again (on a reserved page then: committed, zeroed; on a read-write one: done);
+     - the kernel does not fault pages in, so the calls that hand guest memory to it (file reads and writes) hold kio_lock shared
+       from their touch to their end (hos_guest_kio_begin/end), and a block is given back only when kio_lock is free at once
+       (never waited for: the renderer's pool lock is held here).
+   Below 4 GB and in large pages nothing is given back (as census_release). Only with the heap committed as it is touched
+   (hos_heap_on_touch, Windows): the first touch is what brings a page back. */
+#if defined(_WIN32)
+static SRWLOCK kio_lock = SRWLOCK_INIT;
+static volatile uint64_t zero_busy_lo, zero_busy_hi;
+static uint64_t zero_given, zero_scanned, zero_busy_io, zero_had_data, zero_refused;
+void hos_guest_kio_begin(uint64_t addr, uint64_t size) {
+    AcquireSRWLockShared(&kio_lock);
+    hos_guest_touch(addr, size);
+}
+void hos_guest_kio_end(void) { ReleaseSRWLockShared(&kio_lock); }
+/* The handler's part (mkw_glue.c commit_on_touch): 1 when guest lies in the block being given back; it returns once the block
+   is done (given back or read-write again), and the access is to be tried again */
+int hos_zero_wait(uint64_t guest) {
+    if (!(guest >= __atomic_load_n(&zero_busy_lo, __ATOMIC_SEQ_CST) && guest < __atomic_load_n(&zero_busy_hi, __ATOMIC_SEQ_CST)))
+        return 0;
+    while (guest >= __atomic_load_n(&zero_busy_lo, __ATOMIC_SEQ_CST) && guest < __atomic_load_n(&zero_busy_hi, __ATOMIC_SEQ_CST))
+        YieldProcessor();
+    return 1;
+}
+static int block_zero(const uint8_t *p) {
+    const uint64_t *q = (const uint64_t *)p;
+    for (int i = 0; i < 0x10000 / 8; i += 8)
+        if (q[i] | q[i + 1] | q[i + 2] | q[i + 3] | q[i + 4] | q[i + 5] | q[i + 6] | q[i + 7]) return 0;
+    return 1;
+}
+/* ((Triforce, 12-02) The MB's blocks worth a try, found with no lock held: in his 12-01 play every pass that found work held the
+   renderer's pools lock for its whole 40 ms (a MB at a time, taken again at once), and the replay, which takes that lock many
+   times a frame, waited: 50 ms frames with ~40 ms nobody named ("give-backs 1 (195 MB, 40.2 ms)" in the host's stall line). 80% of
+   the blocks hold data, so the question "in RAM, read-write, all zeros?" is asked first outside the lock; only an MB with such a
+   block takes it, and inside it only those blocks are looked at again (the decommit's own checks are unchanged). Bit i: block i */
+typedef struct { void *va; ULONG_PTR attr; } ZeroWsx;
+static ZeroWsx zero_q[256];   /* (the census's thread alone) */
+static uint32_t zero_mask;    /* (zero_release's blocks to try: zero_candidates' answer for the MB) */
+static int zero_query(uint64_t lo, uint64_t hi) {
+    typedef BOOL(WINAPI * QueryWs)(HANDLE, PVOID, DWORD);
+    static QueryWs query;
+    if (!query) query = (QueryWs)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSetEx");
+    if (!query || hi <= lo || hi - lo > (1ULL << 20)) return 0;
+    const int npages = (int)((hi - lo) >> 12);
+    for (int i = 0; i < npages; i++) zero_q[i].va = (void *)GP(lo + ((uint64_t)i << 12)), zero_q[i].attr = 0;
+    return query(GetCurrentProcess(), zero_q, (DWORD)(npages * sizeof *zero_q)) ? 1 : 0;
+}
+static int zero_block_usable(uint64_t lo, uint64_t b) {
+    const int first = (int)((b - lo) >> 12);
+    for (int i = first; i < first + 16; i++) {
+        const ULONG_PTR a = zero_q[i].attr;
+        /* (Valid bit 0, Win32Protection bits 4-14, Shared bit 15, Locked bit 22) */
+        if (!((a & 1) && ((a >> 4) & 0x7FF) == PAGE_READWRITE && !(a & (1u << 15)) && !(a & (1u << 22)))) return 0;
+    }
+    return 1;
+}
+static uint32_t zero_candidates(uint64_t lo, uint64_t hi) {
+    extern uint64_t hos_large_lo, hos_large_hi;
+    if (hos_large_hi && lo < hos_large_hi && hi > hos_large_lo) return 0;
+    if (lo < (1ULL << 32)) return 0;
+    lo &= ~0xFFFFULL;
+    if (!zero_query(lo, hi)) return 0;
+    uint32_t mask = 0;
+    for (uint64_t b = lo; b + 0x10000 <= hi; b += 0x10000) {
+        if (!zero_block_usable(lo, b)) continue;
+        zero_scanned++;
+        if (!block_zero(GP(b))) { zero_had_data++; continue; }
+        mask |= 1u << ((b - lo) >> 16);
+    }
+    return mask;
+}
+/* rx_guest_release's callback for [lo, hi) (a MB at most): the zero blocks given back; 1 when any was */
+static int zero_release(uint64_t lo, uint64_t hi) {
+    extern uint64_t hos_large_lo, hos_large_hi;
+    if (hos_large_hi && lo < hos_large_hi && hi > hos_large_lo) return 0;
+    if (lo < (1ULL << 32)) return 0;
+    if (zero_mask != 0xFFFFFFFFu) {   /* ((12-02) the blocks zero_candidates found, asked again under the lock, alone) */
+        lo &= ~0xFFFFULL;
+        if (!zero_mask || !zero_query(lo, hi)) return 0;
+        /* the blocks still usable and zero, as runs of neighbours: one read-only flip and one decommit a run (a run that
+           turns out to hold a written byte after the flip is made read-write again whole: its blocks wait for a later pass) */
+        uint32_t ok = 0;
+        for (uint64_t b = lo; b + 0x10000 <= hi; b += 0x10000) {
+            const uint32_t bit = 1u << ((b - lo) >> 16);
+            if ((zero_mask & bit) && zero_block_usable(lo, b) && block_zero(GP(b))) ok |= bit;
+        }
+        uint64_t given = 0;
+        for (int i = 0; i < 32 && ok >> i;) {
+            if (!(ok >> i & 1)) { i++; continue; }
+            int j = i;
+            while (j < 32 && (ok >> j & 1)) j++;
+            const uint64_t rlo = lo + ((uint64_t)i << 16), rhi = lo + ((uint64_t)j << 16), n = rhi - rlo;
+            i = j;
+            if (!TryAcquireSRWLockExclusive(&kio_lock)) { zero_busy_io++; continue; }
+            __atomic_store_n(&zero_busy_lo, rlo, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&zero_busy_hi, rhi, __ATOMIC_SEQ_CST);
+            DWORD old = 0;
+            int done = 0;
+            if (VirtualProtect(GP(rlo), n, PAGE_READONLY, &old)) {
+                int zero = 1;
+                for (uint64_t b = rlo; b < rhi && zero; b += 0x10000) zero = block_zero(GP(b));
+                if (zero && VirtualFree(GP(rlo), n, MEM_DECOMMIT)) done = 1;
+                else VirtualProtect(GP(rlo), n, PAGE_READWRITE, &old), zero_refused++;
+            }
+            __atomic_store_n(&zero_busy_hi, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&zero_busy_lo, 0, __ATOMIC_SEQ_CST);
+            ReleaseSRWLockExclusive(&kio_lock);
+            if (done) {
+                CENSUS_LOCK();
+                gc_change(&census, GC_HELD, rlo, rhi, 0);
+                gc_change(&census, GC_KEPT, rlo, rhi, 0);
+                CENSUS_UNLOCK();
+                given += n;
+            }
+        }
+        zero_given += given;
+        return given > 0;
+    }
+    /* (which pages are in RAM and read-write: QueryWorkingSetEx, one call for the MB. Not VirtualQuery: it walks every page of
+       the committed region it is asked in, and the game's are GBs: 132,681 asks of it made a pass of 57 s of kernel time in the
+       first lab tour, the pools' lock and the address space's held through it, the replay and the game's frees stalled for
+       seconds. A page not in RAM is left: it costs no RAM now) */
+    typedef struct { void *va; ULONG_PTR attr; } Wsx;
+    typedef BOOL(WINAPI * QueryWs)(HANDLE, PVOID, DWORD);
+    static QueryWs query;
+    if (!query) query = (QueryWs)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSetEx");
+    lo &= ~0xFFFFULL;
+    if (!query || hi <= lo || hi - lo > (1ULL << 20)) return 0;
+    static Wsx q[256];   /* (the census's thread alone) */
+    const int npages = (int)((hi - lo) >> 12);
+    for (int i = 0; i < npages; i++) q[i].va = (void *)GP(lo + ((uint64_t)i << 12)), q[i].attr = 0;
+    if (!query(GetCurrentProcess(), q, (DWORD)(npages * sizeof *q))) return 0;
+    uint64_t given = 0;
+    for (uint64_t b = lo; b + 0x10000 <= hi; b += 0x10000) {
+        const int first = (int)((b - lo) >> 12);
+        int usable = 1;
+        for (int i = first; i < first + 16 && usable; i++) {
+            const ULONG_PTR a = q[i].attr;
+            /* (Valid bit 0, Win32Protection bits 4-14, Shared bit 15, Locked bit 22) */
+            usable = (a & 1) && ((a >> 4) & 0x7FF) == PAGE_READWRITE && !(a & (1u << 15)) && !(a & (1u << 22));
+        }
+        if (!usable) continue;
+        zero_scanned++;
+        if (!block_zero(GP(b))) { zero_had_data++; continue; }
+        if (!TryAcquireSRWLockExclusive(&kio_lock)) { zero_busy_io++; continue; }
+        __atomic_store_n(&zero_busy_lo, b, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&zero_busy_hi, b + 0x10000, __ATOMIC_SEQ_CST);
+        DWORD old = 0;
+        int done = 0;
+        if (VirtualProtect(GP(b), 0x10000, PAGE_READONLY, &old)) {
+            if (block_zero(GP(b)) && VirtualFree(GP(b), 0x10000, MEM_DECOMMIT)) done = 1;
+            else VirtualProtect(GP(b), 0x10000, PAGE_READWRITE, &old), zero_refused++;
+        }
+        __atomic_store_n(&zero_busy_hi, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&zero_busy_lo, 0, __ATOMIC_SEQ_CST);
+        ReleaseSRWLockExclusive(&kio_lock);
+        if (done) {
+            CENSUS_LOCK();
+            gc_change(&census, GC_HELD, b, b + 0x10000, 0);
+            gc_change(&census, GC_KEPT, b, b + 0x10000, 0);
+            CENSUS_UNLOCK();
+            given += 0x10000;
+        }
+    }
+    zero_given += given;
+    return given > 0;
+}
+/* A pass (the census's thread): the ranges freed since the last one taken in, then up to max_bytes of them looked at, a MB at a
+   time. The bytes given back this pass */
+/* ((Triforce, 12-03) Whether the PC is short of memory now: Windows' memory load at 75% or more, or under 3 GB of commit left.
+   The zero pages given back are the game's to touch again, and each touch of one is a page fault and a commit: on a PC with
+   RAM to spare that was all the give-back did. His save's spot, 32 GB: the 0.1% low 58.9-62.4 fps with it, 68.0 without, frame
+   spikes 7-10 -> 3, 1.6 GB given back and touched again in a minute. On a 16 GB PC (or the lab's memhog) the load is past 75%
+   in play, and the give-back runs as before (12-01: the tour's stall time 14.2 -> 6.6 s there) */
+/* ((Triforce, 12-03) short of memory: under 3 GB of RAM available or of commit left, and short until both are past 4 GB again (the
+   margin). The first rule, a memory load of 75%, flipped every few seconds on his 32 GB PC in play (8 GB free at 75%), and each
+   flip gave back again what this rule keeps from churning: a 55 ms frame where the renderer's idle imports went and came back */
+static int mem_short_now(void) {
+    static int was;
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return 1;
+    const unsigned long long left = ms.ullAvailPhys < ms.ullAvailPageFile ? ms.ullAvailPhys : ms.ullAvailPageFile;
+    was = left < (was ? (4ULL << 30) : (3ULL << 30));
+    return was;
+}
+int64_t hos_mem_zero_give_back(uint64_t max_bytes) {
+    static int on = -1, forced = 0;
+    if (on < 0) {
+        const char *e = getenv("HOS_MEM_ZERO_BACK");
+        on = !(e && atoi(e) == 0) && hos_heap_on_touch && hos_mem_census_on();
+        forced = e && atoi(e) == 1;   /* (=1: at every pass, short of memory or not, as 12-01 had it) */
+        hos_log("mem: the zero pages of freed imports given back: %s (HOS_MEM_ZERO_BACK=0: off, =1: always)",
+                !on ? (hos_heap_on_touch ? "off" : "off (the heap is committed whole)")
+                    : forced ? "always" : "while the PC is short of memory (under 3 GB of RAM or of commit left, until both are past 4 GB)");
+    }
+    if (!on) return 0;
+    int rx_freed_ranges(uint64_t (*out)[2], int max);   /* (rx_backend.c) */
+    int rx_guest_release(uint64_t lo, uint64_t hi, int (*release)(uint64_t lo, uint64_t hi));
+    static uint64_t (*todo)[2];
+    static int ntodo, captodo;
+    uint64_t got[256][2];
+    for (int n; (n = rx_freed_ranges(got, 256)) > 0;) {
+        if (ntodo + n > captodo) {
+            const int cap = (ntodo + n) * 2;
+            uint64_t(*grown)[2] = (uint64_t(*)[2])realloc(todo, (size_t)cap * sizeof *todo);
+            if (!grown) break;
+            todo = grown, captodo = cap;
+        }
+        for (int i = 0; i < n; i++) todo[ntodo][0] = got[i][0] & ~0xFFFFULL, todo[ntodo][1] = got[i][1], ntodo++;
+        if (n < 256) break;
+    }
+    if (!forced) {   /* (the ranges are kept: given back at the first pass the PC is short) */
+        static int was = -1;
+        const int now = mem_short_now();
+        if (now != was) {
+            static int told;
+            if (told++ < 20)
+                hos_log("mem: the zero pages' give-back %s (%d ranges waiting)", now ? "runs: the PC is short of memory" : "waits: memory to spare", ntodo);
+            was = now;
+        }
+        if (!now) return 0;
+    }
+    const uint64_t given0 = zero_given;
+    uint64_t looked = 0;
+    /* ((12-02) HOS_MEM_ZERO_LOCKED_MS: the pass's time inside the renderer's lock at most, in holds of a MB each (default 16 ms; the look outside it is
+       capped at 60 ms of the census thread's own time and blocks no one). HOS_MEM_ZERO_PREFILTER=0: the 12-01 way (every MB in
+       the lock, 40 ms a pass) */
+    static int prefilter = -1;
+    static int64_t locked_cap_ns;
+    if (prefilter < 0) {
+        const char *e = getenv("HOS_MEM_ZERO_PREFILTER");
+        prefilter = !(e && atoi(e) == 0);
+        const char *m = getenv("HOS_MEM_ZERO_LOCKED_MS");
+        locked_cap_ns = (int64_t)((m && atof(m) > 0 ? atof(m) : 16.0) * 1e6);
+    }
+    int64_t stall0 = 0, locked_ns = 0;
+    const int64_t t0 = hos_now_ns();
+    const int64_t wall_cap = prefilter ? 60000000 : 40000000;
+    if (!prefilter) stall0 = stall_host_begin();
+    while (ntodo > 0 && looked < max_bytes && hos_now_ns() - t0 < wall_cap && locked_ns < locked_cap_ns) {
+        uint64_t *r = todo[ntodo - 1];
+        const uint64_t lo = r[0], hi = r[1] - r[0] > (1ULL << 20) ? r[0] + (1ULL << 20) : r[1];
+        const int io = hos_guest_io_begin(GP(lo), hi - lo);   /* (the lazy write-back's pages there paid first, as census_offer) */
+        if (!prefilter) {
+            zero_mask = 0xFFFFFFFFu;
+            rx_guest_release(lo, hi, zero_release);
+        } else if ((zero_mask = zero_candidates(lo, hi)) != 0) {
+            const int64_t s0 = stall_host_begin(), l0 = hos_now_ns();
+            const uint64_t g0 = zero_given;
+            rx_guest_release(lo, hi, zero_release);
+            locked_ns += hos_now_ns() - l0;
+            stall_host_end(STALL_HOST_GIVE_BACK, s0, zero_given - g0);
+        }
+        hos_guest_io_end(io);
+        looked += hi - lo;
+        if (hi >= r[1]) ntodo--;
+        else r[0] = hi;
+        if (prefilter && zero_mask) SwitchToThread();   /* (a thread that waited for the lock gets it before the next MB) */
+    }
+    if (!prefilter) stall_host_end(STALL_HOST_GIVE_BACK, stall0, zero_given - given0);
+    const uint64_t given = zero_given - given0;
+    static int said;
+    if (given && (said++ < 40 || said % 64 == 0))
+        hos_log("mem: %llu MB of zero pages under freed imports given back (%llu MB in all; %llu MB looked at, %d ranges left; blocks: "
+                "%llu scanned, %llu with data, %llu skipped beside a file call, %llu written meanwhile)", (unsigned long long)(given >> 20),
+                (unsigned long long)(zero_given >> 20), (unsigned long long)(looked >> 20), ntodo, (unsigned long long)zero_scanned,
+                (unsigned long long)zero_had_data, (unsigned long long)zero_busy_io, (unsigned long long)zero_refused);
+    return (int64_t)given;
+}
+#else
+void hos_guest_kio_begin(uint64_t addr, uint64_t size) { hos_guest_touch(addr, size); }
+void hos_guest_kio_end(void) {}
+int hos_zero_wait(uint64_t guest) { (void)guest; return 0; }
+int64_t hos_mem_zero_give_back(uint64_t max_bytes) { (void)max_bytes; return 0; }
+#endif
 /* One kept run offered: the lazy write-back's pages there paid first (as FreeMemoryPages does), then the renderer asked */
 static int census_offer(void *ctx, uint64_t lo, uint64_t hi) {
     (void)ctx;
@@ -736,7 +1202,9 @@ int64_t hos_mem_give_back(uint64_t max_bytes) {
     uint64_t runs = 0, refused = 0;
     /* (from 4 GB up: below it AllocateMemoryPages zeroes pages without committing them, and a host call handed one that was
        given back would fail on it without a fault) */
+    const int64_t stall0 = stall_host_begin();   /* ((Triforce, OS-51) the host's part of a long frame: stall_host.h) */
     const uint64_t given = gc_give_back(&census, 1ULL << 32, &cursor, 16ULL << 20, max_bytes, 64, census_offer, NULL, &runs, &refused);
+    stall_host_end(STALL_HOST_GIVE_BACK, stall0, given);
     census_given += given, census_given_runs += runs, census_refused += refused;
     return census_unsupported && !given ? -1 : (int64_t)given;
 }

@@ -18,6 +18,9 @@ struct VendorFacts {
     VkDriverId driver_id{};
     VkPhysicalDeviceType device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     const char* driver_info = "";   // (VkPhysicalDeviceDriverProperties::driverInfo)
+    // ((Triforce, 11-22, MEM-23) VkPhysicalDeviceVulkan11Features::storageInputOutput16. True until the device says otherwise,
+    // so facts made without it name no GCN card: radv_gcn)
+    bool storage_io16 = true;
 };
 
 struct VendorFixes {
@@ -37,6 +40,15 @@ struct VendorFixes {
     // for these drivers (the AMD and Intel ones, and the mobile ones Eden runs on): shadow edges drawn as dashed lines without it.
     // RX_VK_GATHER_OFFSET
     bool gather_offset = false;
+    // ((Triforce, 11-30) Robust buffer access on (vk_main.cpp: robustBufferAccess and robustBufferAccess2), whatever the Debug
+    // tab's Robust buffers row says, for Intel's Windows driver. With it off (the row's default since 11-17) an Arc B570, an
+    // Arc Pro B70 and an Arc A770 lost the device at the title's first button press, all three in the frame the file select
+    // first draws, at the draws of its text (program 0ed5737e4ec64d5d, whose vertex stage reads each glyph's 224 bytes from
+    // a storage buffer by its instance, unchecked: the game's own global loads) or just before them; an Arc B580 with the row
+    // On went through the same frame and played on. Out-of-range buffer reads are dropped then, not followed to an unmapped
+    // address. Not in the translation (but for what fetch_bounds_buffers leaves to it, which the program cache's stamp
+    // counts, on these GPUs alone). RX_VK_ROBUST (vk_main.cpp's switch, read there before this) forces it either way
+    bool robust_buffers = false;
 };
 
 /// Which of the fixes the device needs (before the RX_VK_ switches: vendor_fixes_env)
@@ -45,6 +57,14 @@ struct VendorFixes {
 /// bits are for it (nan_bits), and on Windows the task + mesh draws through the compute fallback (vk_main.cpp)
 inline bool amd_older_compiler(const VendorFacts& f) {
     return f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY && f.driver_info && std::strstr(f.driver_info, "proprietary shader compiler");
+}
+
+/// ((Triforce, 11-22, the performance audit's MEM-23 and PIPE-56, after Source A's) AMD's GCN 1 to 4 GPUs under Mesa's RADV
+/// (GFX6 to GFX8: the HD 7000 cards to the RX 400 and 500 ones), told by the one thing RADV reports differently there: no
+/// 16-bit storage input and output, which Vega and every later GPU has. Never true under another driver (AMD's own
+/// Windows driver on the same cards is not RADV), nor for NVIDIA or Intel. It names the cards; it changes nothing by itself
+inline bool radv_gcn(const VendorFacts& f) {
+    return f.driver_id == VK_DRIVER_ID_MESA_RADV && !f.storage_io16;
 }
 
 inline VendorFixes vendor_fixes(const VendorFacts& f) {
@@ -64,6 +84,7 @@ inline VendorFixes vendor_fixes(const VendorFacts& f) {
     default:
         break;
     }
+    x.robust_buffers = f.driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
     return x;
 }
 
@@ -75,6 +96,7 @@ template <class Get> void vendor_fixes_env(VendorFixes& x, Get get) {
     over("RX_VK_FETCH_BOUNDS", x.fetch_bounds);
     over("RX_VK_NAN_BITS", x.nan_bits);
     over("RX_VK_GATHER_OFFSET", x.gather_offset);
+    over("RX_VK_ROBUST", x.robust_buffers);
 }
 
 } // namespace mkwvk

@@ -28,17 +28,24 @@
    The sensitivity is the mouse's (the menu's Mouse sensitivity, - and =): 0.1 degrees a count at 1. HOS_MOUSE_INVERT_Y=1
    or the menu's Invert mouse vertical flips up and down. */
 #include "hos.h"
+#include "../gpu/vk/vk_api.h"   /* (HOS_OPT_CAMERA_CENTERING) */
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "input_movie.h"   /* ((Triforce) MovieCam: an input recording's camera lines, host/input_movie.c) */
 
 int hos_mouse_take(int32_t *dx, int32_t *dy);                                   /* display.c */
 void hos_mouse_give_back(int32_t dx, int32_t dy);                               /* display.c */
 int rx_option(int id, int otherwise);
 extern double hos_mouse_sens;
+int hos_script_mouse_take(int32_t *dx, int32_t *dy);                            /* nn_hid.c: a test script's MX=, MY= */
+double hos_mouse_sensitivity(void);                                             /* nn_hid.c: the sensitivity before a read set it */
+int hos_input_movie_active(void);                                               /* input_movie.c */
+int hos_input_movie_cam_begin(MovieCam *c, uint32_t *block, uint32_t *inputs);
+void hos_input_movie_cam_end(const MovieCam *c);
 
 enum { LIMITS_AT = 0x178, PITCH_AT = 0x18c, YAW_AT = 0x1a4, STATE_AT = 0x204 };
 #define LIVE_NS 150000000LL   /* (the hook ran this recently: the camera takes the mouse) */
@@ -66,13 +73,21 @@ static int native_on(void) {
     static const char *env;
     static int looked;
     if (!looked) looked = 1, env = getenv("HOS_MOUSE_NATIVE");
-    return env ? atoi(env) != 0 : rx_option(6, 0);
+    return env ? atoi(env) != 0 : rx_option(6, 0) == 1;   /* ((Triforce) 2: Off) */
 }
 
 static int invert_y(void) {
     static int env = -1;
     if (env < 0) env = getenv("HOS_MOUSE_INVERT_Y") != NULL;
     return env || rx_option(8, 0);   /* (the menu's Invert mouse vertical) */
+}
+/* ((Triforce) 11-24) HOS_MOUSE_INVERT_X=1, or the menu's Invert mouse horizontal (option 190, HOS_OPT_MOUSE_INVERT_X):
+   left and right. The game's own camera inversion and the menu's Invert camera X turn the right stick around, which the
+   mouse is not here */
+static int invert_x(void) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("HOS_MOUSE_INVERT_X"); env = e && atoi(e) != 0; }
+    return env || rx_option(190, 0);
 }
 
 /* a camera's angles as the game keeps them: limits in order within +-90, angles finite */
@@ -91,6 +106,12 @@ static int free_look(void) {
     return (state == STATE_FOLLOWS || state == STATE_PLAYER) && game_free != 0;
 }
 
+/* (Triforce) The Controls tab's Camera centering row (HOS_OPT_CAMERA_CENTERING: 1 the game's own), whatever the mouse's
+   mode. The game's state-3 yaw follow asks before it runs (nx2/oot_patches.py patch_camera_centering): 0 lets it run as
+   the game has it, which is the answer at the row's default and without a renderer; 1 with the row Off. (The lifted game
+   calls it: the link fails without it) */
+int hos_disable_camera_centering(void) { return !rx_option(HOS_OPT_CAMERA_CENTERING, 1); }
+
 /* nn_hid.c, with each read of the controller: 1 while the game leaves the camera to the player, 0 while it takes the
    right stick for its own use (ZR, the bow's aim; L, the item wheel; R) */
 void hos_mouse_native_free(int free) { InterlockedExchange(&game_free, free ? 1 : 0); }
@@ -100,9 +121,68 @@ void hos_mouse_native_free(int free) { InterlockedExchange(&game_free, free ? 1 
    mouse both turn the camera instead of undoing each other. */
 void hos_mouse_native_stick(int held) { InterlockedExchange(&stick_held, held ? 1 : 0); }
 
-/* f_80644c80's first line (nx2/oot_patches.py): cam is the player camera, the game's thread */
+/* f_80644c80's first line (nx2/oot_patches.py): cam is the player camera, the game's thread.
+   (Triforce) An input recording takes each update's decisions down (HOS_INPUT_RECORD: whether the mouse camera was on,
+   whether the game left the camera free, whether a stick turned it, and the degrees the mouse turned it by), and a replay
+   gives them back at the same update (HOS_INPUT_PLAY) in place of the mouse, the menu's row and the window's clock: the
+   camera then turns as it did, whatever the mouse and the settings do now (host/input_movie.c) */
+/* ((Triforce, 11-27) The player camera's state as it changes, the first 12 times a run, with what last pushed the right
+   stick (host/nn_hid.c): 3 follows Link, 4 the player's (the game's own centering waits for R3 or a recenter). A load of
+   his save in the lab: -1 -> 4 -> 0 -> 3 within 0.5 s, nothing on the stick. A report: at some loads the camera stopped
+   following Link until R3 (a Pro controller connected over Bluetooth while it loaded); the next log says whether the
+   camera stayed in 4 and whether a stick, the mouse or the keys pushed it then. Whatever the Mouse camera row */
+static void camera_state_note(uint64_t cam) {
+    static uint32_t was = 0xffffffffu;
+    static int said;
+    static int64_t first_ns;
+    static SRWLOCK lock = SRWLOCK_INIT;   /* (the game's executors update it on several threads) */
+    if (said >= 12 || !looks_like_camera(cam)) return;
+    uint32_t state;
+    memcpy(&state, GP(cam + STATE_AT), 4);
+    if (state == was) return;
+    AcquireSRWLockExclusive(&lock);
+    const uint32_t before = was;
+    was = state;
+    ReleaseSRWLockExclusive(&lock);
+    if (before == state) return;
+    const int64_t now = hos_now_ns();
+    if (!first_ns) first_ns = now;
+    said++;
+    void hos_hid_rstick_said(char *out, size_t n);
+    char who[320];
+    hos_hid_rstick_said(who, sizeof who);
+    hos_log("camera: state %d -> %u (%s), %.1f s after the first camera; the right stick last pushed by: %s",
+            before == 0xffffffffu ? -1 : (int)before, state,
+            state == STATE_PLAYER ? "the player's: the game follows Link again after R3" : state == STATE_FOLLOWS ? "follows Link" :
+            "another view",
+            (now - first_ns) / 1e9, who);
+}
+
 void hos_mouse_camera(uint64_t cam) {
-    if (!cam || !native_on() || !looks_like_camera(cam)) return;
+    if (!cam) return;
+    camera_state_note(cam);
+    /* (no recording written or played: as before, the mouse camera's row first, and nothing of the guest's read while it is
+       off. With one, every update goes through it, the native camera on or not) */
+    const int recorded = hos_input_movie_active();
+    int native = recorded ? -1 : native_on();
+    if (!native || !looks_like_camera(cam)) return;
+    MovieCam mc;
+    int movie = -1;   /* (-1 none, 0 recording, 1 playing) */
+    if (recorded) {
+        /* (the state block as the update begins, +0x178 on (LIMITS_AT .. YAW_AT and past it): the camera's fingerprint, put
+           back there by HOS_INPUT_SYNC; and the object the camera's update reads what it eases to from) */
+        uint64_t source;
+        memcpy(&source, GP(MOVIE_VIEW_INPUTS), 8);
+        uint32_t *inputs = source >= 0x80000000ULL && source + MOVIE_VIEW_IN_AT + 4 * MOVIE_VIEW_IN_WORDS < HOS_GUEST_SPACE ?
+                           (uint32_t *)GP(source + MOVIE_VIEW_IN_AT) : NULL;
+        movie = hos_input_movie_cam_begin(&mc, (uint32_t *)GP(cam + MOVIE_VIEW_AT), inputs);
+    }
+    if (native < 0) native = movie == 1 ? mc.native : native_on();
+    if (movie == 0) mc.native = (uint8_t)native;
+    if (!native) {
+        if (movie >= 0) hos_input_movie_cam_end(&mc);   /* (recorded: also a replay's, when it is recorded too) */
+        return;
+    }
     /* Only while it is the view: following Link (3) or turned by the player (4). Aiming the slingshot in first person
        leaves this camera updating with its state 0 while another one draws (traced at Hyrule Castle); shops are reported
        the same. In any other state the mouse is the right stick, which those views turn by (the hook counts as not
@@ -123,28 +203,49 @@ void hos_mouse_camera(uint64_t cam) {
             said[nsaid++] = state;
             hos_log("mouse native: camera state %u: the mouse is the right stick", state);
         }
+        if (movie >= 0) hos_input_movie_cam_end(&mc);
         return;
     }
     InterlockedExchange64(&last_hook_ns, hos_now_ns());
     InterlockedExchange(&last_state, geti(cam + STATE_AT));
-    if (!free_look()) {   /* (a menu, an item wheel, a lock-on, the bow: the game's camera, and the motion is the right stick's, nn_hid.c) */
+    const int free = movie == 1 ? mc.free : free_look(), held = movie == 1 ? mc.held : stick_held != 0;
+    if (movie == 0) mc.free = (uint8_t)free, mc.held = (uint8_t)held;
+    if (!free) {   /* (a menu, an item wheel, a lock-on, the bow: the game's camera, and the motion is the right stick's, nn_hid.c) */
         target_ok = 0;
+        if (movie >= 0) hos_input_movie_cam_end(&mc);
         return;
     }
     if (InterlockedExchange64(&last_camera, (LONG64)cam) != (LONG64)cam && cameras_seen++ < 8)
         hos_log("mouse native: the player camera at %#llx turns with the mouse", (unsigned long long)cam);
     /* (a new camera, or one the game's own stick turned: its angles now are where the mouse starts from) */
-    if (!target_ok || own_camera != cam || stick_held) {
+    if (!target_ok || own_camera != cam || held) {
         own_camera = cam;
         target_yaw = getf(cam + YAW_AT);
         target_pitch = getf(cam + PITCH_AT);
         target_ok = 1;
     }
-    int32_t dx, dy;
-    if (hos_mouse_take(&dx, &dy) && (dx || dy)) {
-        const double k = DEG_PER_COUNT * hos_mouse_sens;
-        target_yaw -= (float)(dx * k);
-        target_pitch += (float)((invert_y() ? -dy : dy) * k);
+    float dyaw = 0, dpitch = 0;
+    int moved = 0;
+    if (movie == 1) {   /* (a replay: the recording's turn at this update) */
+        moved = mc.moved, dyaw = mc.dyaw, dpitch = mc.dpitch;
+    } else {
+        int32_t dx, dy, sx, sy;
+        if (hos_mouse_take(&dx, &dy) && (dx || dy)) {
+            const double k = DEG_PER_COUNT * hos_mouse_sens;
+            dyaw = (float)((invert_x() ? -dx : dx) * k);
+            dpitch = (float)((invert_y() ? -dy : dy) * k);
+            moved = 1;
+        }
+        if (hos_script_mouse_take(&sx, &sy)) {   /* ((Triforce) a test script's motion, MX= and MY=: nn_hid.c) */
+            const double k = DEG_PER_COUNT * hos_mouse_sensitivity();
+            dyaw += (float)((invert_x() ? -sx : sx) * k);
+            dpitch += (float)((invert_y() ? -sy : sy) * k);
+            moved = 1;
+        }
+    }
+    if (moved) {
+        target_yaw -= dyaw;
+        target_pitch += dpitch;
         const float lo = getf(cam + LIMITS_AT), hi = getf(cam + LIMITS_AT + 4);
         while (target_yaw > 180.0f) target_yaw -= 360.0f;
         while (target_yaw < -180.0f) target_yaw += 360.0f;
@@ -153,6 +254,8 @@ void hos_mouse_camera(uint64_t cam) {
         if ((++applied & 4095) == 1)
             hos_log("mouse native: %lld moves applied; pitch %.2f yaw %.2f", applied, target_pitch, target_yaw);
     }
+    if (movie == 0) mc.moved = (uint8_t)moved, mc.dyaw = dyaw, mc.dpitch = dpitch;
+    if (movie >= 0) hos_input_movie_cam_end(&mc);
     /* (put back every frame: the camera eases and follows by itself inside one, but none of that adds up to a view that
        drifts back toward Link while the mouse is the camera) */
     putf(cam + YAW_AT, target_yaw), putf(cam + PITCH_AT, target_pitch);

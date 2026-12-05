@@ -3,7 +3,7 @@
 
    page -> launcher  {t:'ready'}  {t:'win', a:'min'|'max'|'close'}  {t:'pick', kind:'file'|'folder'}  {t:'drop', files:[file:// on Linux]}
                      {t:'cmd', c:<name>, ...args}   (build, stop, retry, play, update, playold, showgame, open, lang, folder, setting,
-                                                    saves.import, saves.export, saves.open, mods.*, bench, benchstop, benchapply,
+                                                    saves.import, saves.export, saves.open, mods.*, rando.* (rando.js), bench, benchstop, benchapply,
                                                     report, sound, color, workback, ...)
    launcher -> page  {t:'hello', chrome, os}   {t:'state', ...parts}   {t:'go', s}   {t:'check', st, name, msg}
                      {t:'work', ...}   {t:'log', lines}   {t:'toast', html}   {t:'sfx', id}   {t:'bench', ...}   {t:'max', on}
@@ -11,7 +11,8 @@
    Without a launcher (a plain browser) demo.js answers instead, so the design can be looked at anywhere. */
 'use strict';
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// ((Triforce, 11-26) the single quote too: a value inside url('...') in a style attribute (a GameBanana picture) cannot end it)
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 /* ---------------- the window this page lives in ---------------- */
 const HOST = window.chrome && window.chrome.webview ? 'win' : (window.external && typeof window.external.sendMessage === 'function' ? 'linux' : null);
@@ -106,11 +107,31 @@ function startBuffer(m, t) {
   src.start();
   m.src = src; m.g = g; m.v = v; m.loading = false;
 }
+/* An <audio> element's source, as a blob: URL of the file read with fetch. (WebKitGTK's media player can't read the
+   launcher's own app:// scheme, MediaError 4, though fetch can; the direct URL stays the fallback.) One per file and
+   media version. */
+const blobs = new Map();
+let blobsFor;
+function audioSrc(name) {
+  if (HOST !== 'linux') return Promise.resolve('audio/' + name + '.wav');   // (Windows' WebView2 plays the scheme's files as before)
+  if (blobsFor !== S.media.v) { blobs.forEach(p => p.then(u => { if (u.startsWith('blob:')) URL.revokeObjectURL(u); })); blobs.clear(); blobsFor = S.media.v; }
+  let p = blobs.get(name);
+  if (!p) {
+    const url = 'audio/' + name + '.wav';
+    p = fetch(url).then(r => { if (!r.ok) throw new Error(name + ': ' + r.status); return r.blob(); })
+      .then(b => URL.createObjectURL(b.type ? b : new Blob([b], { type: 'audio/wav' })), () => url);
+    blobs.set(name, p);
+  }
+  return p;
+}
 function startElement(m) {
-  const el = new Audio('audio/' + m.name + '.wav'); el.loop = m.loop; el.volume = level(m);
-  m.el = el; m.loading = false;
-  el.play().catch(() => { m.blocked = true; });
-  if (!m.loop) el.onended = () => oneShotEnded(m);
+  audioSrc(m.name).then(src => {
+    if (m.dead) return;
+    const el = new Audio(src); el.loop = m.loop; el.volume = level(m);
+    m.el = el; m.loading = false;
+    el.play().catch(() => { m.blocked = true; });
+    if (!m.loop) el.onended = () => oneShotEnded(m);
+  });
 }
 function level(m) { return Math.max(0, Math.min(1, m.k * m.k * (S.sound.muted ? 0 : S.sound.music))); }
 function oneShotEnded(m) { m.target = 0; m.k = 0; if (curTrack === m.name) { curTrack = null; afterOneShot(m.name); } nowPlaying(); }
@@ -158,16 +179,36 @@ function audioTick(t) {
 }
 const SFX_IDS = ['cursor', 'tab_l', 'tab_r', 'decide', 'decide_l', 'cancel', 'open', 'close', 'success', 'error'];
 let sfxPool = null, lastCursor = 0;
+/* The sounds play through Web Audio, decoded once, so a sound starts with the hover or press that made it (an <audio>
+   element is slow to start in WebKitGTK, and the cursor sound came noticeably late); <audio> elements are the fallback,
+   for a page without Web Audio or a file it cannot decode. */
+function sfxElements(p, n) {
+  p.a = [0, 1, 2].map(() => { const a = new Audio(); a.preload = 'auto'; return a; });
+  audioSrc(n).then(src => p.a.forEach(a => { a.src = src; }));
+}
 function loadSfx() {
   if (sfxPool || !S.media.sfx) return;
   sfxPool = {};
-  SFX_IDS.forEach(n => { sfxPool[n] = { i: 0, a: [0, 1, 2].map(() => { const a = new Audio('audio/' + n + '.wav'); a.preload = 'auto'; return a; }) }; });
+  SFX_IDS.forEach(n => {
+    const p = sfxPool[n] = { i: 0, a: [], buf: null };
+    if (HOST !== 'linux' || !audioCtx()) return sfxElements(p, n);   // (Web Audio for the sounds on Linux alone: Windows as before)
+    fetch('audio/' + n + '.wav').then(r => { if (!r.ok) throw new Error(n + ': ' + r.status); return r.arrayBuffer(); })
+      .then(ab => new Promise((ok, no) => { const q = actx.decodeAudioData(ab, ok, no); if (q && q.then) q.then(ok, no); }))
+      .then(b => { p.buf = b; }, () => sfxElements(p, n));
+  });
 }
 function sfx(n) {
   if (!sfxPool || S.sound.muted || !S.sound.sfx) return;
   if (n === 'cursor') { const t = performance.now(); if (t - lastCursor < 55) return; lastCursor = t; }
   const p = sfxPool[n]; if (!p) return;
-  const a = p.a[p.i++ % 3]; a.currentTime = 0; a.volume = S.sound.sfx * (n === 'cursor' ? .8 : 1); a.play().catch(() => {});
+  const vol = S.sound.sfx * (n === 'cursor' ? .8 : 1);
+  if (p.buf) {
+    const src = actx.createBufferSource(), g = actx.createGain();
+    src.buffer = p.buf; g.gain.value = vol; src.connect(g); g.connect(actx.destination);
+    src.onended = () => g.disconnect(); src.start();
+    return;
+  }
+  const a = p.a[p.i++ % 3]; if (!a || !a.src) return; a.currentTime = 0; a.volume = vol; a.play().catch(() => {});
 }
 function nowPlaying() {
   $('#nowT').textContent = curTrack ? TRACKS[curTrack] : S.media.music ? 'Nothing playing' : 'Music comes from your game once it is added';
@@ -194,9 +235,9 @@ document.addEventListener('pointerdown', e => {
 });
 
 /* ---------------- screens ---------------- */
-const MAIN = ['home', 'mods', 'saves', 'settings'];
+const MAIN = ['home', 'mods', 'rando', 'char', 'saves', 'settings'];
 const FIRST_RUN = ['welcome', 'reveal', 'done'];
-const MUSIC = { welcome: null, reveal: 'saria', work: 'temple', done: 'itemget', home: 'fairy', saves: 'fairy', mods: 'fairy', settings: 'fairy', bench: 'fairy', brun: null, playing: null };
+const MUSIC = { welcome: null, reveal: 'saria', work: 'temple', done: 'itemget', home: 'fairy', saves: 'fairy', mods: 'fairy', rando: 'fairy', char: 'fairy', settings: 'fairy', bench: 'fairy', brun: null, playing: null };
 let screen = null;
 function go(name) {
   if (name === screen || !$('#s-' + name)) return;
@@ -214,6 +255,8 @@ function go(name) {
   setFocus($('#' + $('#s-' + name).dataset.first) || focusables()[0], false);
   if (name === 'mods' && !S.mods.loaded) cmd('mods.list', { tab: S.mods.tab, q: '' });
   if (name === 'saves') cmd('saves.list');
+  if (name === 'rando') cmd('rando.open');
+  if (typeof charShown === 'function') charShown(name);   // (the Character page: char.js)
   cmd('screen', { s: name });
 }
 function afterOneShot(name) { if (name === 'itemget' && (MUSIC[screen] === 'fairy' || screen === 'done')) music('fairy'); }
@@ -237,6 +280,7 @@ function setFocus(el, sound) {
   const letGo = focused && focused.id === 'cpSv' && focused.classList.contains('held');   // (the colour square lets go when focus leaves it)
   if (letGo) focused.classList.remove('held');
   focused = el; el.classList.add('kf');
+  if (typeof randoFocus === 'function') randoFocus(el);   // (the Randomizer page's tip line: rando.js)
   if (letGo || el.id === 'cpSv') colorMsg();
   if (el.tagName === 'INPUT') el.focus(); else if (document.activeElement && document.activeElement.tagName === 'INPUT') document.activeElement.blur();
   if (document.body.classList.contains('kb')) el.scrollIntoView({ block: 'nearest' });
@@ -303,7 +347,7 @@ function back() {
 function tab(d) {
   if (!MAIN.includes(screen) && screen !== 'bench') return;
   const i = MAIN.indexOf(screen === 'bench' ? 'settings' : screen);
-  sfx(d < 0 ? 'tab_l' : 'tab_r'); go(MAIN[(i + d + 4) % 4]);
+  sfx(d < 0 ? 'tab_l' : 'tab_r'); go(MAIN[(i + d + MAIN.length) % MAIN.length]);
 }
 let toastT = 0;
 function toast(html) {
@@ -327,8 +371,11 @@ const ACTIONS = {
   mod: (id) => openModSheet(id),
   sc: (i) => openSaveSheet(+i),
   file: (i) => { S.cur = +i; drawHome(); },
+  texpack: () => cmd(S.texpack && S.texpack.busy ? 'texpackstop' : 'texpack'),
+  evilhd: () => { const r = evilRow(); if (!r) return; r.v = +r.v === 1 ? 0 : 1; drawEvilHd(); cmd('gopt.value', { key: 'evil_hd', value: r.v }); },
   bringin: () => openSaveFlow('import'),
   copyout: () => openSaveFlow('export'),
+  benchstop: () => cmd('benchstop'),   // ((Triforce, 11-26) the run screen's Esc / B: its data-back named this, which was no action)
   opt: (a, el) => { $$('.opt', el.parentElement).forEach(o => o.classList.toggle('sel', o === el)); },
   row: (id) => settingRow(id),
   choose: (id) => cmd('choose', { id }),
@@ -344,6 +391,8 @@ function closeSheet(quiet) {
   if (!$('#sheetBg').classList.contains('open')) return;
   $('#sheetBg').classList.remove('open'); if (!quiet) sfx('close');
   if (sheetReturn && document.contains(sheetReturn) && visible(sheetReturn)) { focused = null; setFocus(sheetReturn); }
+  // (the row it opened from is gone, drawn anew meanwhile: the screen's first place, never a button of the closed sheet)
+  else if (screen && $('#s-' + screen)) { focused = null; setFocus($('#' + $('#s-' + screen).dataset.first) || focusables()[0]); }
 }
 function openVol() { $('#vol').classList.add('open'); sfx('open'); setFocus($('[data-vol="music"]')); }
 function closeVol(quiet) { if (!$('#vol').classList.contains('open')) return; $('#vol').classList.remove('open'); if (!quiet) sfx('close'); setFocus($('#spk')); }
@@ -426,6 +475,36 @@ function addLog(lines) {
 }
 
 /* ---------------- home ---------------- */
+/// ((Triforce, 11-25) Evil HD on the home screen, the owner's ask: the game's own row (evil_hd, the Graphics tab), on or off
+/// with one click; the same setting as the game's menu and F2. Hidden where the game's settings are not known (no game yet))
+function evilRow() {
+  const g = S.gameopts; if (!g || !g.data) return null;
+  for (const t in g.data) for (const s of g.data[t]) for (const r of s.rows) if (r.key === 'evil_hd') return r;
+  return null;
+}
+function drawEvilHd() {
+  const r = evilRow(), box = $('#evilHd'); if (!box) return;
+  box.style.display = r ? '' : 'none'; if (!r) return;
+  const on = +r.v === 1, locked = !!(S.gameopts && S.gameopts.locked);
+  box.classList.toggle('on', on); box.classList.toggle('off', locked);
+  box.title = r.help || '';
+  $('#evilHdSub').textContent = locked ? 'Close the game to change it · F2 works while you play'
+    : 'Remastered textures, edges and shadows · F2 in game';
+  drawTexPack();
+}
+// ((Triforce, 11-25) the Remastered textures row under the switch: Evil HD's texture pack, downloaded into the game folder
+function drawTexPack() {
+  const p = S.texpack, box = $('#ehPack'), r = evilRow(); if (!box) return;
+  const show = !!(p && r && p.have !== 'nogame'); box.style.display = show ? '' : 'none'; if (!show) return;
+  box.classList.toggle('busy', !!p.busy); box.classList.toggle('have', p.have === 'installed');
+  const pct = Math.round((p.frac || 0) * 100);
+  $('#ehPackSub').textContent = p.busy ? (p.line || 'Downloading') + ' · ' + pct + '%'
+    : p.have === 'installed' ? 'Installed · shown while Evil HD is on'
+    : p.have === 'partial' ? 'Stopped part way · goes on where it stopped'
+    : '4,505 textures at twice the detail · ' + (p.size || '18 GB');
+  $('#ehPackBtn').textContent = p.busy ? 'Stop' : p.have === 'installed' ? 'Manage' : p.have === 'partial' ? 'Continue' : 'Download';
+  $('#ehPackBar').style.width = (p.busy ? pct : 0) + '%';
+}
 function picUrl(f) { return f && f.pic ? `url("${f.pic}")` : 'none'; }
 function drawHome() {
   const h = S.home; if (!h) return;
@@ -441,11 +520,12 @@ function drawHome() {
   $('#playBtn').classList.toggle('off', !!h.off);
   $('#hLinks').innerHTML = (h.links || []).map(l => l.act ? `<span class="lnk" data-f data-act="${esc(l.act)}">${l.html}</span>` : `<span>${l.html}</span>`).join('');
   const url = picUrl(f);
-  ['#homeImg', '#homePic', '#savesImg', '#modsImg', '#setImg', '#playImg', '#benchImg'].forEach(s => $(s).style.backgroundImage = url);
+  ['#homeImg', '#homePic', '#savesImg', '#modsImg', '#randoImg', '#setImg', '#playImg', '#benchImg'].forEach(s => $(s).style.backgroundImage = url);
   $('#s-home').classList.toggle('nopic', !f);
   $('#hCap').textContent = f ? `${f.label} · ${f.last ? 'your last save · ' : ''}picture from the game` : '';
   $('#strip').innerHTML = files.map((x, i) => `<div class="f${i === S.cur ? ' on' : ''}" data-f data-act="file:${i}" id="f${i}"><img src="${esc(x.pic)}" alt=""><small>${esc(x.label)}</small></div>`).join('');
   $('.files').style.display = files.length ? '' : 'none';
+  drawEvilHd();
   const n = h.news;
   $('#whatsnew').innerHTML = n ? `<h4>${esc(n.title)}${n.more && h.mode !== 'update' ? ' · <span class="lnk" data-f data-act="open:changes">All changes</span>' : ''}</h4>` + n.items.map(i => `<p><b>${esc(i.b)}</b> ${esc(i.p)}</p>`).join('') : '';
 }
@@ -516,6 +596,10 @@ function gameRows(tab) {
 }
 function pct(r) { return r.hi > r.lo ? Math.round((r.v - r.lo) / (r.hi - r.lo) * 1000) / 10 : 0; }
 function drawSettings() {
+  // ((Triforce, 11-26) a game-option slider being dragged, or whose value is on its way, is not drawn over: every state
+  // message drew the page anew, the dragged slider was gone from under the pointer, and the value at that moment was the one kept)
+  if (S.gDrag || S.gSend) { S.gPending = true; return; }
+  S.gPending = false;
   const tabs = [{ id: 'launcher', name: 'Launcher' }].concat(S.gameopts && S.gameopts.tabs || []);
   if (!tabs.some(t => t.id === S.settab)) S.settab = 'launcher';
   const keep = focused && focused.id;
@@ -538,20 +622,36 @@ function gStep(el, v) {
   v = Math.max(lo, Math.min(hi, lo + Math.round((v - lo) / st) * st));
   el.dataset.v = v; const p = hi > lo ? (v - lo) / (hi - lo) * 100 : 0;
   el.querySelector('i').style.width = p + '%'; el.querySelector('u').style.left = p + '%';
-  const lab = el.parentElement.querySelector('.gval'); if (lab) lab.textContent = String(v);
+  // (the randomizer's multiples show as 1.5x: rando.js rNum)
+  const lab = el.parentElement.querySelector('.gval'); if (lab) lab.textContent = el.dataset.times ? (v / +el.dataset.times).toFixed(2).replace(/\.?0+$/, '') + '\u00d7' : String(v);
   return v;
 }
-let gSendT = 0;
-function gSend(el) { clearTimeout(gSendT); gSendT = setTimeout(() => cmd('gopt.value', { key: el.dataset.gkey, value: +el.dataset.v }), 350); }
+let gSendT = 0, gSendEl = null;
+// (the randomizer's page waits while a value is on its way (S.rSend) or a slider is held (S.rDrag), then draws: rando.js drawRando.
+// Another slider's value on its way goes at once, so none is lost)
+const gKey = el => el.dataset.rkey ? 'r:' + el.dataset.rkey : 'g:' + el.dataset.gkey;
+function gFire() {
+  const el = gSendEl; gSendEl = null; clearTimeout(gSendT); if (!el) return;
+  if (el.dataset.rkey) { S.rSend = false; cmd('rando.set', { id: el.dataset.rkey, value: +el.dataset.v }); } else { S.gSend = false; cmd('gopt.value', { key: el.dataset.gkey, value: +el.dataset.v }); }
+}
+function gSend(el) {
+  if (gSendEl && gKey(gSendEl) !== gKey(el)) gFire();
+  clearTimeout(gSendT); gSendEl = el;
+  if (el.dataset.rkey) S.rSend = true; else S.gSend = true;
+  gSendT = setTimeout(gFire, 350);
+}
 document.addEventListener('pointerdown', e => {
-  const s = e.target.closest('.slider[data-gkey]'); if (!s || s.closest('.off')) return;
+  const s = e.target.closest('.slider[data-gkey], .slider[data-rkey]'); if (!s || s.closest('.off')) return;
   e.preventDefault(); setFocus(s, true);
-  const mv = ev => { const b = s.getBoundingClientRect(); gStep(s, +s.dataset.lo + (ev.clientX - b.left) / b.width * (+s.dataset.hi - +s.dataset.lo)); };
+  if (s.dataset.rkey) S.rDrag = true; else S.gDrag = true;
+  // (held by the slider, so letting go outside the window still ends the drag; a move with no button down ends it too)
+  try { s.setPointerCapture(e.pointerId); } catch (x) { }
+  const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); S.rDrag = false; S.gDrag = false; sfx('cursor'); gSend(s); };
+  const mv = ev => { if (!ev.buttons) return up(); const b = s.getBoundingClientRect(); if (b.width > 0) gStep(s, +s.dataset.lo + (ev.clientX - b.left) / b.width * (+s.dataset.hi - +s.dataset.lo)); };
   mv(e);
-  const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); sfx('cursor'); gSend(s); };
-  addEventListener('pointermove', mv); addEventListener('pointerup', up);
+  addEventListener('pointermove', mv); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 });
-function gNudge(d) { if (!focused || !focused.dataset.gkey || focused.closest('.off')) return false; gStep(focused, +focused.dataset.v + d * (+focused.dataset.step || 1)); sfx('cursor'); gSend(focused); return true; }
+function gNudge(d) { if (!focused || !(focused.dataset.gkey || focused.dataset.rkey) || focused.closest('.off')) return false; gStep(focused, +focused.dataset.v + d * (+focused.dataset.step || 1)); sfx('cursor'); gSend(focused); return true; }
 function settingRow(id) { cmd('setting', { id }); }
 // (the list is asked for each time the page opens, so it shows what is true now: Steam, shortcuts, the game folder)
 new MutationObserver(() => { if ($('#s-settings').classList.contains('on')) cmd('settings.list'); }).observe($('#s-settings'), { attributes: true, attributeFilter: ['class'] });
@@ -754,7 +854,7 @@ function onBench(b) {
     $('#benchEb').textContent = b.eb || '';
     $('#places').innerHTML = (b.places || []).map(p => `<div class="place noimg${p.fps2 != null ? ' two' : ''}"><div class="pg">${sparkline(p.graph)}${p.graph2 ? sparkline(p.graph2, 'b') : ''}</div>` +
       (p.fps2 != null
-        ? `<div class="two"><b>${esc(p.name)}</b><span><i>Your settings</i><strong>${p.fps}</strong> fps &#183; low ${p.low}</span><span class="vs"><i>${esc(b.second || '')}</i><strong>${p.fps2}</strong> fps &#183; low ${p.low2}</span></div></div>`
+        ? `<div class="two"><b>${esc(p.name)}</b><span><i>${esc(b.first || 'Your settings')}</i><strong>${p.fps}</strong> fps &#183; low ${p.low}</span><span class="vs"><i>${esc(b.second || '')}</i><strong>${p.fps2}</strong> fps &#183; low ${p.low2}</span></div></div>`
         : `<div><b>${esc(p.name)}</b><span><strong>${p.fps}</strong> fps &#183; low ${p.low}</span></div></div>`)).join('');
     $('#verdict').innerHTML = b.verdict || '';
     $('#recs').innerHTML = (b.recs || []).map(r => `<div class="rec${r.same ? ' same' : ''}"><b>${esc(r.name)}</b><s>${esc(r.from)}</s><em>&#8594;</em><strong>${esc(r.to)}</strong></div>`).join('');
@@ -782,6 +882,10 @@ onHost(m => {
         if (!had.music && S.media.music && screen) { const want = MUSIC[screen]; curTrack = null; music(want === 'itemget' ? 'fairy' : want); }
       }
       drawPill(); drawHome(); drawReveal(); drawSaves(); drawSettings(); if (m.mods) drawMods(); nowPlaying();
+      if (m.rando && m.rando.schema) S.randoSchema = m.rando.schema;   // (OOTRR's settings come once; the rows every time)
+      if (m.randoMade) S.rtab = 'seeds';
+      if ((m.rando || m.randoMade) && typeof drawRando === 'function') drawRando();
+      if (m.char && typeof drawChar === 'function') drawChar();
       if (m.done) { $('#doneEb').textContent = S.done.eb || ''; $('#doneLead').textContent = S.done.lead || ''; }
       break;
     }
@@ -794,6 +898,7 @@ onHost(m => {
     case 'choice': openChoice(m); break;
     case 'ask': openAsk(m); break;
     case 'bench': onBench(m); break;
+    case 'charLook': case 'charExact': case 'charCal': if (typeof charMessage === 'function') charMessage(m); break;
     case 'copy': navigator.clipboard && navigator.clipboard.writeText(m.text).then(() => toast('Copied'), () => toast('Could not copy')); break;
   }
 });
@@ -804,9 +909,9 @@ document.addEventListener('keydown', e => {
   if (document.activeElement && document.activeElement.tagName === 'INPUT' && !['Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'Tab'].includes(e.key)) return;
   const k = e.key; let used = true;
   const ca = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[k];
-  if (ca && colorNudge(ca[0], ca[1])) { }   // (the colour picker's square and hue take the arrows first)
+  if (ca && (colorNudge(ca[0], ca[1]) || (typeof charNudge === 'function' && charNudge(ca[0], ca[1])))) { }   // (the colour picker's square and hue take the arrows first)
   else if (focused && focused.dataset.vol && (k === 'ArrowLeft' || k === 'ArrowRight')) { setVol(focused.dataset.vol, S.sound[focused.dataset.vol] + (k === 'ArrowLeft' ? -.05 : .05)); sfx('cursor'); }
-  else if (focused && focused.dataset.gkey && (k === 'ArrowLeft' || k === 'ArrowRight')) gNudge(k === 'ArrowLeft' ? -1 : 1);
+  else if (focused && (focused.dataset.gkey || focused.dataset.rkey) && (k === 'ArrowLeft' || k === 'ArrowRight')) gNudge(k === 'ArrowLeft' ? -1 : 1);
   else if (k === 'ArrowLeft') move(-1, 0); else if (k === 'ArrowRight') move(1, 0);
   else if (k === 'ArrowUp') move(0, -1); else if (k === 'ArrowDown') move(0, 1);
   else if (k === 'Enter' || k === ' ') activate(focused);
@@ -825,10 +930,11 @@ function pad(t) {
   const gp = [...(navigator.getGamepads ? navigator.getGamepads() : [])].find(g => g && g.connected); if (!gp) return;
   const B = i => gp.buttons[i] && gp.buttons[i].pressed;
   const edge = (i, fn) => { const p = B(i); if (p && !held[i]) { document.body.classList.add('kb'); unlocked = true; fn(); } held[i] = p; };
-  const slide = d => { if (colorNudge(d, 0)) return true; if (focused && focused.dataset.vol) { setVol(focused.dataset.vol, S.sound[focused.dataset.vol] + d * .05); sfx('cursor'); return true; } return gNudge(d); };
+  const slide = d => { if (colorNudge(d, 0) || (typeof charNudge === 'function' && charNudge(d, 0))) return true; if (focused && focused.dataset.vol) { setVol(focused.dataset.vol, S.sound[focused.dataset.vol] + d * .05); sfx('cursor'); return true; } return gNudge(d); };
   edge(0, () => activate(focused)); edge(1, back); edge(4, () => tab(-1)); edge(5, () => tab(1));
   edge(3, toggleMute); edge(9, () => { if (MAIN.includes(screen)) go('settings'); });
-  edge(12, () => colorNudge(0, 1) || move(0, -1)); edge(13, () => colorNudge(0, -1) || move(0, 1)); edge(14, () => slide(-1) || move(-1, 0)); edge(15, () => slide(1) || move(1, 0));
+  const cn = (dx, dy) => colorNudge(dx, dy) || (typeof charNudge === 'function' && charNudge(dx, dy));
+  edge(12, () => cn(0, 1) || move(0, -1)); edge(13, () => cn(0, -1) || move(0, 1)); edge(14, () => slide(-1) || move(-1, 0)); edge(15, () => slide(1) || move(1, 0));
   const x = gp.axes[0] || 0, y = gp.axes[1] || 0, dir = Math.abs(x) > .55 ? (x > 0 ? 'r' : 'l') : Math.abs(y) > .55 ? (y > 0 ? 'd' : 'u') : '';
   if (dir && (dir !== stickDir || t - stickAt > 220)) {
     document.body.classList.add('kb'); stickAt = t + (dir !== stickDir ? 160 : 0);

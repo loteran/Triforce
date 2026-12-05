@@ -43,21 +43,25 @@ public sealed class Tools
         try { return File.Exists(file) ? File.ReadLines(file).FirstOrDefault()?.Trim() : null; } catch (Exception) { return null; }
     }
 
-    /// <summary>The tools to run make_game with, null when there are none. Windows: &lt;install&gt;\tools with its python\python.exe (or
-    /// "python" from the PATH when that file is missing); else, outside a test run, a development checkout above the exe
-    /// (TRIFORCE_PYTHON or "python"). Linux: HOOKSHOT_TOOLS, with HOOKSHOT_PYTHON or the image's usr/python/bin/python3.</summary>
+    /// <summary>The tools to run make_game with, null when there are none. Windows: &lt;install&gt;\tools with its python\python.exe;
+    /// else, in a local build outside a test run, a development checkout above the exe (TRIFORCE_PYTHON or "python"). Linux:
+    /// HOOKSHOT_TOOLS, with HOOKSHOT_PYTHON or the image's usr/python/bin/python3.</summary>
     public ToolSet? Find()
     {
         var bundled = Folder;
         if (File.Exists(Path.Combine(bundled, "nx2", "make_game.py")))
         {
+            // ((Triforce, 11-26) Windows: the tools' own Python, by its full path even when it is missing (antivirus: GameIntake says
+            // so, and the start fails plainly). A bare "python" was looked up in the launcher's folder and the current folder first,
+            // where any python.exe would have run, or found the Store's alias, which ran nothing)
             var py = ctx.IsWindows ? Path.Combine(bundled, "python", "python.exe") : Path.Combine(bundled, "python", "bin", "python3");
-            return new ToolSet(bundled, File.Exists(py) ? py : ctx.IsWindows ? "python" : "python3");
+            return new ToolSet(bundled, File.Exists(py) || ctx.IsWindows ? py : "python3");
         }
         if (!ctx.IsWindows && LinuxTools() is { } lt) return lt;
         // (a development copy: the launcher run from inside a checkout uses its sources and the PC's Python. Never in a test run,
-        // which has its own tools or none)
-        if (ctx.TestRoot != null) return null;
+        // which has its own tools or none; ((Triforce, 11-26) and only for a local build or TRIFORCE_DEV=1: a release looked in
+        // every folder above its own, up to the drive's root, where another account could have put an nx2\make_game.py)
+        if (ctx.TestRoot != null || !(BuildInfo.IsDev || ctx.Env("TRIFORCE_DEV") == "1")) return null;
         for (var d = new DirectoryInfo(ctx.SelfDir); d != null; d = d.Parent)
             if (File.Exists(Path.Combine(d.FullName, "nx2", "make_game.py")))
                 return new ToolSet(d.FullName, ctx.Env("TRIFORCE_PYTHON") ?? (ctx.IsWindows ? "python" : "python3"));
@@ -229,12 +233,24 @@ public sealed class Tools
     }
 
     /// <summary>Whether the tools in folder hold base b whole (progress: 0..1 while it reads the files). Remembers a match in base.have.</summary>
+    /// <summary>((Triforce, 11-21, ticket "Every tools update re-downloads the whole base, even when it didn't change") A file of the
+    /// base that the tools rewrite as they run: the bundled Python's bytecode caches (__pycache__\*.pyc), which Python writes
+    /// again whenever its sources are newer or the cache's interpreter differs. Their sizes and hashes in base.list were those of
+    /// the packed folder, so after one build 352 of the 417 differed and every update fetched the whole base (~95% of the tools)
+    /// again. Not compared: one that is stale or missing is made again by Python itself.</summary>
+    public static bool Regenerated(string path)
+    {
+        var p = path.Replace('\\', '/');
+        return p.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase) || p.Contains("/__pycache__/", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool HasBase(Base b, string folder, Action<double>? progress)
     {
         foreach (var d in b.Dirs)
             if (!Directory.Exists(Path.Combine(folder, d))) return false;
         foreach (var f in b.Files)   // (every file there, at its size: quick, and enough once base.have says the rest was read)
         {
+            if (Regenerated(f.Path)) continue;
             var fi = new FileInfo(Path.Combine(folder, f.Path));
             if (!fi.Exists || fi.Length != f.Size) return false;
         }
@@ -244,6 +260,7 @@ public sealed class Tools
         long total = Math.Max(1, b.Files.Sum(f => f.Size)), done = 0;
         foreach (var f in b.Files)
         {
+            if (Regenerated(f.Path)) { done += f.Size; continue; }
             string got;
             using (var s = File.OpenRead(Path.Combine(folder, f.Path))) got = Convert.ToHexStringLower(SHA256.HashData(s));
             if (got != f.Sha) return false;
@@ -285,6 +302,9 @@ public sealed class Tools
                 }
             foreach (var f in b.Files)   // (the base whole in the new folder, whichever way it came)
             {
+                // ((Triforce, 11-22, the v0.7.0 update stop "The tools' base lacks python/Lib/.../__pycache__/...pyc") the bytecode
+                // caches as HasBase takes them: rewritten by Python as it runs, so kept bases have them at other sizes or not at all)
+                if (Regenerated(f.Path)) continue;
                 var fi = new FileInfo(Path.Combine(part, f.Path));
                 if (!fi.Exists || fi.Length != f.Size) throw new InvalidDataException("The tools' base lacks " + f.Path + " (or it has another size): they were not changed.");
             }

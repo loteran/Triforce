@@ -1,5 +1,5 @@
 // (hookshot) A temporal upscaler in place of OoT's gameplay upscale network: the frame chain (vk_temporal.h), shared by the
-// engines that draw with it, NVIDIA DLSS (vk_dlss.cpp) and AMD FSR 4 (vk_fsr4.cpp).
+// engines that draw with it, NVIDIA DLSS (vk_dlss.cpp), AMD FSR 4 (vk_fsr4.cpp) and ((Triforce) Intel XeSS (vk_xess.cpp).
 // The chain is hckrman101's, from their NVIDIA DLSS (#841): the camera, the inputs pass, the actor motion and the jitter's
 // state, moved here from vk_dlss.cpp unchanged in what they do, so that DLSS and FSR share them.
 //
@@ -32,7 +32,8 @@
 // reason in the log when it changes.
 //
 // The Insert menu's Upscaler row (opts.dlss, upscaler_rows.h) chooses the engine; RX_VK_DLSS=1 / 2 (DLSS, DLAA) or
-// RX_VK_FSR4=1 / 2 (FSR 4, its native anti-aliasing) over it, and =0 takes that engine out for the run. AMD FSR 3.1
+// RX_VK_FSR4=1 / 2 (FSR 4, its native anti-aliasing) or ((Triforce) RX_VK_XESS=1 / 2 (Intel XeSS, its Native AA) over it,
+// and =0 takes that engine out for the run. AMD FSR 3.1
 // (vk_fsr3.cpp, the row's value 3, 6 for its Native AA, or RX_VK_FSR=1 / 2) has inputs of its own (vk_fsr3_inputs.cpp):
 // while it upscales, this chain stands aside, but for ((Triforce, FSR3-03) temporal_motion_wanted) what moves by itself:
 // the draws store their positions as for an engine, and the chain draws them again into FSR's motion (fsr3_motion:
@@ -53,14 +54,19 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "capture_tables.h"   // ((Triforce, the upscaler audit's UPS-02) the stored draws' tables, kept from frame to frame)
 #include "dlss_actor.h"
 #include "dlss_checks.h"
 #include "dlss_math.h"
+#include "flat_map.h"   // ((Triforce, 12-03) index_ranges)
+#include "redraw_state.h"    // ((Triforce, the upscaler audit's UPS-03) what a redraw still has to set)
 #include "framegen_rows.h"   // ((Triforce) pose_of, camera_cut: a camera cut starts a new history)
 #include "fsr3_math.h"       // ((Triforce, FSR4-10) jitter_phases: AMD's jitter length, for FSR 4 too)
 #include "stream_order.h"
+#include "temporal_jitter.h"   // ((Triforce) the host's jitter, one whole sample
 #include "temporal_rules.h"   // ((Triforce, FSR4-1, FSR4-2) Retry, native_at)
 #include "sharpen_rules.h"    // ((Triforce, S1, S8) the Sharpness row as the engines', the texture LOD bias)
 #include "upscaler_rows.h"
@@ -68,13 +74,18 @@
 #include "vk_hudless.h"
 #include "vk_ngxfg.h"
 #include "vk_draw.h"
+#include "vk_gprof.h"   // ((Triforce, 12-03) the chain's parts timed by name: RX_VK_PASS_TIMING)
 #include "vk_fsr3.h"   // (fsr3_wanted: AMD FSR 3.1 upscales with inputs of its own)
 #include "vk_fsr3fi.h"   // (frames_wanted: not before the bloom with frame interpolation on)
 #include "vk_ffx3.h"   // (AMD's own library as the engine of the row's FSR 3.1)
 #include "vk_fsr3_inputs.h"   // ((Triforce, FSR3-03) its inputs' Frame and scene sizes: temporal_fsr3_motion)
+#include "vk_fsr3fi.h"   // ((Triforce) frames_wanted: AMD FSR 3.1's frame interpolation asked, temporal_fg_motion)
 #include "vk_fsr4.h"
+#include "vk_xess.h"     // ((Triforce) Intel XeSS, the chain's third engine)
+#include "xess_rules.h"  // (RX_VK_XESS as it is read)
 #include "vk_menu.h"
 #include "vk_renodx.h"   // (renodx_built: temporal_scene_format)
+#include "vk_n64.h"      // ((Triforce, N64 Classic) its 3D pass takes the gameplay upscale while it is on: temporal_mode)
 #include "vk_texture.h"
 
 #include "shaders/dlss_actor_frag_spv.h"
@@ -85,6 +96,7 @@
 #include "shaders/dlss_out_hdr_comp_spv.h"
 #include "shaders/dlss_prep_hdr_comp_spv.h"
 #include "shaders/dlss_prep_comp_spv.h"
+#include "reshade/fx_runtime.h"   // ((Triforce) reshade::depth_requested: the scene's depth for a ReShade preset that reads it)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -102,44 +114,70 @@ int env_switch(const char* name) {   // (-1: unset)
 namespace {
 int env_dlss() { static const int v = env_switch("RX_VK_DLSS"); return v; }   // (read at the first ask, as the others)
 int env_fsr4() { static const int v = env_switch("RX_VK_FSR4"); return v; }
+int env_xess() { static const int v = xess_rules::env_mode(getenv("RX_VK_XESS")); return v; }   // ((Triforce) Intel XeSS)
+/// ((Triforce) An engine of this chain: DLSS / DLAA, FSR 4 / its native AA, Intel XeSS / its Native AA
+bool chain_engine(int v) { return ur::is_dlss(v) || ur::is_fsr4(v) || ur::is_xess(v); }
+/// (linux fork) ...and, once temporal_mode_of has said it, FSR 3.1 through AMD's library (vk_ffx3.cpp): ur::FSR3 comes out
+/// of it only when that library draws it
+bool chain_drawn(int mode) { return chain_engine(mode) || mode == ur::FSR3; }
+/// Whether the chosen engine runs here (its library's answer)
+bool engine_runs(int v) {
+    return (!ur::is_dlss(v) || dlss_why() == DLSS_OK) && (!ur::is_fsr4(v) || fsr4_why() == FSR_OK) &&
+           (!ur::is_xess(v) || xess_why() == XESS_OK);
+}
 bool stood_in(int mode);          // ((Triforce, FSR4-1) below: the engine off after failures, the game's upscale in its place)
 void rearm_on_choice(int choice);  // (and a fresh choice on the Upscaler row trying it anew)
 }  // namespace
 
 bool temporal_env_chosen() {
-    // (only where the engine asked for runs: else a saved FSR 3.1 stays, not the game's own. DLSS before FSR 4, as below)
+    // (only where the engine asked for runs: else a saved FSR 3.1 stays, not the game's own. DLSS before FSR 4 before XeSS,
+    // as below)
     if (env_dlss() > 0) return dlss_why() == DLSS_OK;
-    return env_fsr4() > 0 && fsr4_why() == FSR_OK;
+    if (env_fsr4() > 0) return fsr4_why() == FSR_OK;
+    return env_xess() > 0 && xess_why() == XESS_OK;
 }
 
-int temporal_mode() {
-    const int dlss = env_dlss(), fsr4 = env_fsr4();
-    int v = opts.dlss;
-    rearm_on_choice(v);
+int temporal_mode_of(int choice, bool now) {
+    const int dlss = env_dlss(), fsr4 = env_fsr4(), xess = env_xess();
+    int v = choice;
     if (dlss > 0) v = dlss >= 2 ? ur::DLAA : ur::DLSS;   // (2 and up: DLAA, as RX_VK_DLSS was clamped before)
     else if (fsr4 > 0) v = fsr4 >= 2 ? ur::FSR4_AA : ur::FSR4;
-    // (FSR 3.1 asked for (the row's 3, RX_VK_FSR=1) and AMD's own library there and working (vk_ffx3.cpp): an engine of this
-    // chain, as FSR 4 is, with the chain's inputs. Otherwise it is the game's own as far as the chain is concerned, and
-    // Triforce's own passes upscale (vk_fsr3.cpp): one upscaler at a time, and one camera jitter. A switch above goes over the
-    // row's FSR 3.1 too (fsr3_requested asks temporal_env_chosen); RX_VK_FSR=1 goes over them)
-    if (fsr3_requested() && ffx3_usable()) return ur::FSR3;
-    if (!ur::is_dlss(v) && !ur::is_fsr4(v)) return ur::GAME;
-    if (fsr3_wanted()) return ur::GAME;
+    else if (xess > 0) v = xess >= 2 ? ur::XESS_AA : ur::XESS;
+    // ((Triforce, 11-22, N64 Classic) while its 3D pass draws the gameplay upscale, the game's own as far as the chain is
+    // concerned (n64_rules.h upscaler): no jitter, no motion, no feature drawn. The row and the switches keep their values
+    if (now) v = n64_rules::upscaler(n64_in_front(), v);
+    // (linux fork) FSR 3.1 asked for (the row's 3, RX_VK_FSR=1) and AMD's own library there and working (vk_ffx3.cpp): an
+    // engine of this chain, as FSR 4 is, with the chain's inputs (fsr3_requested_of asks temporal_env_chosen and N64 Classic)
+    if (fsr3_requested_of(choice, now) && ffx3_usable()) return ur::FSR3;
+    // (FSR 3.1, the row's 3, is not an engine of this chain: the game's own as far as it is concerned. Nor anything while
+    // FSR 3.1 upscales: one upscaler at a time, and one camera jitter. A switch above goes over the row's FSR 3.1 too
+    // (fsr3_wanted asks temporal_env_chosen); RX_VK_FSR=1 goes over them)
+    if (!chain_engine(v)) return ur::GAME;
+    if (fsr3_wanted_of(choice, now)) return ur::GAME;
     if (ur::is_dlss(v) && dlss_why() != DLSS_OK) return ur::GAME;
     if (ur::is_fsr4(v) && fsr4_why() != FSR_OK) return ur::GAME;
+    if (ur::is_xess(v) && xess_why() != XESS_OK) return ur::GAME;   // ((Triforce) Intel XeSS)
     // ((Triforce, FSR4-1) off after failing again and again: the game's own, which the Upscaler row and the rows after it
     // then say. Not while it waits to try again: the hooks that feed the chain stay on for the retry)
-    if (stood_in(v)) return ur::GAME;
+    if (now && stood_in(v)) return ur::GAME;
     return v;
 }
 
+int temporal_mode() {
+    // ((Triforce, 11-26) the row as applied, not as it is being stepped: vk_menu.h applied_dlss)
+    const int v = applied_dlss();
+    rearm_on_choice(v);
+    return temporal_mode_of(v, true);
+}
+
 int temporal_stood_in() {
-    const int dlss = env_dlss(), fsr4 = env_fsr4();
-    int v = opts.dlss;
+    const int dlss = env_dlss(), fsr4 = env_fsr4(), xess = env_xess();
+    int v = applied_dlss();   // ((Triforce, 11-26) as applied)
     if (dlss > 0) v = dlss >= 2 ? ur::DLAA : ur::DLSS;
     else if (fsr4 > 0) v = fsr4 >= 2 ? ur::FSR4_AA : ur::FSR4;
-    if ((!ur::is_dlss(v) && !ur::is_fsr4(v)) || fsr3_wanted()) return ur::GAME;
-    if ((ur::is_dlss(v) && dlss_why() != DLSS_OK) || (ur::is_fsr4(v) && fsr4_why() != FSR_OK)) return ur::GAME;
+    else if (xess > 0) v = xess >= 2 ? ur::XESS_AA : ur::XESS;
+    if (!chain_engine(v) || fsr3_wanted()) return ur::GAME;
+    if (!engine_runs(v)) return ur::GAME;
     return stood_in(v) ? v : ur::GAME;
 }
 bool temporal_wanted() { return temporal_mode() != ur::GAME; }
@@ -172,8 +210,8 @@ bool temporal_sharpens_3d() {
     const int mode = temporal_mode();
     if (ur::is_fsr4(mode)) return true;      // (FSR 4's own, in its dispatch: vk_fsr4.cpp)
     // (AMD's RCAS over DLSS's picture, in the chain below: ((Triforce) the tone mapped picture alone, sharpen_rules.h
-    // lone_rcas; over linear HDR light the window pass sharpens)
-    if (ur::is_dlss(mode)) return fsr3::rcas_ok() && sharpen_rules::lone_rcas(pre_wanted(mode), chain_hdr_scene());
+    // lone_rcas; over linear HDR light the window pass sharpens. Intel XeSS's too: it has no sharpening of its own)
+    if (ur::is_dlss(mode) || ur::is_xess(mode)) return fsr3::rcas_ok() && sharpen_rules::lone_rcas(pre_wanted(mode), chain_hdr_scene());
     return false;
 }
 
@@ -205,6 +243,15 @@ struct Camera {
     bool valid = false;
 };
 
+/// ((Triforce) A ReShade preset's DEPTH input (reshade/fx_runtime.cpp): the scene's depth target as the camera's draw named it,
+/// kept apart from the camera above, which the upscale takes each frame before the preset runs, and kept with the Upscaler at
+/// the game's own too (temporal_note_scene_draw). Its creation number and texture_destroyed_count when taken: there_still)
+struct ReshadeDepth {
+    Texture* texture = nullptr;
+    uint32_t width = 0, height = 0, id = 0;
+    uint64_t noted = 0, frame = 0;
+};
+
 /// An engine as the chain keeps it: started once, failed for good once (not there, or its shaders not made)
 struct Engine {
     const TemporalEngine* e = nullptr;
@@ -220,7 +267,7 @@ int64_t now_ns() {
 
 struct State {
     std::mutex mu;
-    Engine engines[3];               // (DLSS, FSR 4, FSR 3.1 through AMD's library: engine_of)
+    Engine engines[4];               // (DLSS, FSR 4, (Triforce) Intel XeSS, (linux fork) FSR 3.1 through AMD's library: engine_of)
     const TemporalEngine* drawing = nullptr;   // (the engine that drew last: another one starts a new history)
     Image color, depth, motion, output;
     Image sharp;   // ((Triforce, S1) DLSS's picture through AMD's RCAS: the Sharpness row before the HUD
@@ -269,6 +316,8 @@ struct State {
     uint32_t pre_out_id = 0;   // (its creation number and texture_destroyed_count when noted: there_still)
     uint64_t pre_out_noted = 0;
     const Texture* pre_scene = nullptr;
+    uint32_t pre_scene_id = 0;   // (its creation number and texture_destroyed_count when drawn into: pre_scene_alive)
+    uint64_t pre_scene_noted = 0;
     uint64_t pre_late = 0, pre_drawn = 0, pre_missed = 0;
     int pre_miss_run = 0;   // (frames in a row without the point)
     uint64_t pre_late_frame = 0;
@@ -276,6 +325,8 @@ struct State {
     // (the gameplay upscale's output, as last seen: the scene sizes the upscaler can take follow from it,
     // temporal_scene_size. Read on the game's draws without the lock)
     std::atomic<uint32_t> out_w{0}, out_h{0};
+    ReshadeDepth reshade_depth;   // ((Triforce) a ReShade preset's depth, this frame's scene's)
+    std::atomic<uint32_t> reshade_w{0}, reshade_h{0};   // ((Triforce) the picture the preset runs on: the scene sizes it takes)
     std::atomic<uint64_t> last_frame{0};   // (the frame an engine last drew: read on the game's thread too)
     float last_jitter[2]{};   // (its camera's jitter: the frame before's, for the next one)
     float last_vp[16]{};      // (its camera's view-projection: the frame before's)
@@ -284,8 +335,9 @@ struct State {
     std::chrono::steady_clock::time_point last_pose_time{};
     bool have_pose = false;
     uint64_t cuts = 0;
-    std::atomic<uint32_t> jitter_w{0}, jitter_h{0};   // (the scene's size while an engine draws: the host's jitter's scale)
-    std::atomic<uint32_t> jitter_phases{8};           // (its sequence's length, for the engine's scale: dlss_jitter_phases)
+    // ((Triforce) the scene's size while an engine draws, the host's jitter's scale, and its sequence's length for the engine's
+    // scale (dlss_jitter_phases): one sample, whole (temporal_jitter.h)
+    TemporalJitter jitter;
     std::unordered_map<VkImage, VkImageView> depth_views;
     uint64_t depth_views_gen = 0;
     const char* reason = nullptr;
@@ -309,9 +361,19 @@ struct State {
         uint32_t at = 0, nbones = 0;   // (bytes into its buffer: the origin, then the bones from at + 16)
         uint64_t frame = 0;
         int buf = 0;                   // (which of pose_buffers)
+        bool placed = false;           // ((Triforce) read at the draw: its place is known, and the next frame pairs by it)
+        float place[3]{};              // (dlss_actor::place_of)
     };
+    // ((Triforce) copies of one model paired by place, pair_copies: when the frame before's were taken, for the reach; and
+    // the stored draws' frame before's copies with a place, by key)
+    std::chrono::steady_clock::time_point pairs_time{};
+    struct PlacedBefore {
+        uint64_t key = 0;
+        float place[3]{};
+    };
+    std::vector<PlacedBefore> placed_before;
     std::unordered_map<uint64_t, Pose> poses;
-    std::unordered_map<uint64_t, uint32_t> model_bones;   // (by model: the bones its vertices use, 0 when unreadable)
+    FlatMap<uint64_t, uint32_t> model_bones;   // (by model: the bones its vertices use, 0 when unreadable; flat, 12-03)
     struct PoseBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation memory = nullptr;
@@ -333,6 +395,10 @@ struct State {
         uint32_t first = 0, count = 0;
         float jitter[2]{};      // (its own camera's, when own: dlss_actor::camera_jitter; else the scene's is used)
         bool own = false;
+        bool placed = false;    // ((Triforce) a skinned draw's place, read at its draw (note_skinned_place): pair_copies)
+        float place[3]{};
+        bool origin_ok = false; // ((Triforce) not skinned: its object's origin as read at the draw, its place if its model has copies)
+        float origin[3]{};
     };
     // (the camera read last for a stored draw, most draws of a frame having the same one)
     uint64_t capture_camera = 0, capture_camera_view = 0;
@@ -340,8 +406,18 @@ struct State {
     bool capture_camera_own = false;
     uint64_t capture_unjittered = 0;   // (stored draws whose own camera's jitter is not the scene's, since the last status line)
     std::vector<Captured> captured;
-    std::unordered_map<uint64_t, int> captured_models;   // (by model: its draws so far this frame, for the key's nth)
-    std::unordered_map<uint64_t, Captured> captured_before;
+    // ((Triforce, 11-21, the upscaler audit's UPS-02) both keep their memory from frame to frame (capture_tables.h): as
+    // std::unordered_map they took a node from the heap for every stored draw every frame, and gave it back the frame after.
+    // RX_VK_CAPTURE_TABLES=0: as before
+    const bool capture_tables_kept = capture_tables::kept(getenv("RX_VK_CAPTURE_TABLES"));
+    capture_tables::Nth captured_models{capture_tables_kept};   // (by model: its draws so far this frame, for the key's nth)
+    capture_tables::Before<Captured> captured_before{capture_tables_kept};
+    // ((Triforce) the models drawn 2+ times this frame and the frame before (copies: their object's origin is read at the draw),
+    // and where in `captured` each model's first draw is (read once its second shows up))
+    // ((Triforce, 12-03) flat (flat_map.h), their arrays kept from frame to frame: as std::unordered_set/_map each stored draw
+    // took a node from the heap every frame, given back at the frame's end)
+    FlatMap<uint64_t, char> multi_now, multi_before;
+    FlatMap<uint64_t, size_t> capture_first;
     uint64_t captured_frame = 0;
     struct CaptureBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -356,7 +432,9 @@ struct State {
     int capture_ok = -1;               // (buffer device addresses and 64-bit integers in shaders: -1 not asked yet)
     // (by index buffer, count and type: the least and greatest index, read once (dlss_actor::index_range); unreadable: none)
     struct IndexRange { uint32_t lo = 0, hi = 0; bool ok = false; };
-    std::unordered_map<uint64_t, IndexRange> index_ranges;
+    // ((Triforce, 12-03) open addressing (flat_map.h): as std::unordered_map its lookup, on every stored draw, was 87% of
+    // temporal_capture_draw's own time (a prime division and a node pointer followed, a cache miss each))
+    FlatMap<uint64_t, IndexRange> index_ranges;
     uint64_t capture_slots = 0, capture_draws = 0, capture_bytes_peak = 0;   // (since the last status line)
     // (a diagnostic, RX_VK_DLSS_PROBE=1: the first positions of the frame's largest stored draw, this frame's and the frame
     // before's, copied back and compared a few frames later with the camera's motion of the same vertices, in the log)
@@ -384,7 +462,10 @@ struct State {
     uint64_t engines_made = 0;  // (prepare's new histories: a feature or context made again, each a stall in play)
     float status_jitter[2]{};   // (the last evaluation's jitter, in render pixels, and whether it had motion)
     bool status_motion = false;
-    struct Dead { uint64_t frame; std::function<void()> free; };
+    // (value: vk_retirement_value when let go. The frames counted are the replay's: where nothing waits for the present ring
+    // (no window, HOS_HEADLESS) only the recording ring bounds how far behind the GPU is, many frames when a frame has few
+    // recordings, so 4 frames on did not prove the GPU done with it. Freed once both have passed; never at 0)
+    struct Dead { uint64_t frame; uint64_t value; std::function<void()> free; };
     std::vector<Dead> dead;   // (what work in flight may still use: freed a few frames on)
     uint64_t asked = 0;       // (the frame an upscale last asked for an engine: temporal_idle)
     std::atomic<bool> holding{false};   // (an engine's state, images or frees still to do: temporal_idle has something to let go)
@@ -396,22 +477,26 @@ State& st() {
     return s;
 }
 
-/// (Triforce, FSR4-1) The chain's slot of an Upscaler value's engine, without making it (DLSS and DLAA: 0; FSR 4: 1)
-Engine& slot_of(int mode) { return st().engines[ur::is_fsr4(mode) ? 1 : 0]; }
+/// (Triforce, FSR4-1) The chain's slot of an Upscaler value's engine (DLSS and DLAA: 0; FSR 4: 1; (Triforce) Intel XeSS: 2;
+/// (linux fork) FSR 3.1 through AMD's library: 3)
+int slot_index(int mode) { return ur::is_fsr4(mode) ? 1 : ur::is_xess(mode) ? 2 : mode == ur::FSR3 ? 3 : 0; }
+/// The same slot, without making its engine
+Engine& slot_of(int mode) { return st().engines[slot_index(mode)]; }
 /// Off after kFailMax failures in a row, or failed for good: the game's upscale stands in (temporal_mode says GAME)
 bool stood_in(int mode) {
     const Engine& k = slot_of(mode);
     return k.retry.is_off() || k.failed.load(std::memory_order_relaxed);
 }
-/// A fresh choice on the Upscaler row (opts.dlss changed): an engine off after failures is tried anew, with a count from 0
+/// A fresh choice on the Upscaler row (its applied value changed, vk_menu.h applied_dlss): an engine off after failures is
+/// tried anew, with a count from 0
 void rearm_on_choice(int choice) {
     static std::atomic<int> seen{-1};
     if (seen.load(std::memory_order_relaxed) == choice) return;
     const int was = seen.exchange(choice, std::memory_order_relaxed);
     if (was < 0 || was == choice) return;
-    for (int i = 0; i < 2; i++)
-        if (st().engines[i].retry.rearm())
-            logf("vk: upscaler: the Upscaler row set again: %s tried anew", i ? "AMD FSR 4" : "NVIDIA DLSS");
+    static const char* const names[4] = {"NVIDIA DLSS", "AMD FSR 4", "Intel XeSS", "AMD FSR 3.1"};
+    for (int i = 0; i < 4; i++)
+        if (st().engines[i].retry.rearm()) logf("vk: upscaler: the Upscaler row set again: %s tried anew", names[i]);
 }
 
 /// The gameplay upscale's output size, as it is seen: the scene sizes the upscaler can take (temporal_scene_size). Until the
@@ -422,12 +507,13 @@ void note_output(const Texture* out, uint32_t level) {
     s.out_h.store(std::max(1u, out->height >> level), std::memory_order_relaxed);
 }
 
-/// The chain's slot for the engine of an Upscaler value (DLSS and DLAA: DLSS's; FSR 4 and its native AA: FSR 4's; FSR 3.1: AMD's library's)
-int engine_slot(int mode) { return ur::is_fsr4(mode) ? 1 : mode == ur::FSR3 ? 2 : 0; }
+/// The chain's slot for the engine of an Upscaler value (DLSS and DLAA: DLSS's; FSR 4 and its native AA: FSR's; (Triforce)
+/// Intel XeSS and its Native AA: XeSS's; (linux fork) FSR 3.1: AMD's library's)
 Engine& engine_of(int mode) {
     State& s = st();
-    Engine& k = s.engines[engine_slot(mode)];
-    if (!k.e) k.e = ur::is_fsr4(mode) ? fsr4_engine() : mode == ur::FSR3 ? ffx3_engine() : dlss_engine();
+    const int slot = slot_index(mode);
+    Engine& k = s.engines[slot];
+    if (!k.e) k.e = slot == 1 ? fsr4_engine() : slot == 2 ? xess_engine() : slot == 3 ? ffx3_engine() : dlss_engine();
     return k;
 }
 const char* name_of(int mode) {
@@ -437,6 +523,8 @@ const char* name_of(int mode) {
     case ur::FSR3: return "AMD FSR 3.1";
     case ur::FSR4: return "AMD FSR 4";
     case ur::FSR4_AA: return "AMD FSR 4 Native AA";
+    case ur::XESS: return "Intel XeSS";
+    case ur::XESS_AA: return "Intel XeSS Native AA";
     default: return "the game's own";
     }
 }
@@ -449,7 +537,7 @@ bool fail(const char* why) {   // (the network runs: why, when it changes and ev
     return false;
 }
 
-void later(std::function<void()> f) { st().dead.push_back({texture_frame_no(), std::move(f)}); }
+void later(std::function<void()> f) { st().dead.push_back({texture_frame_no(), vk_retirement_value(), std::move(f)}); }
 void drop_image(Image& im);
 
 /// (Triforce, FSR4-1) The engine's creation or evaluation failed (why): what it made is let go, and the chain's images,
@@ -476,9 +564,9 @@ bool fail_again(Engine& k, const char* why) {
 bool waiting(const Engine& k) { return k.retry.waiting(now_ns()); }
 void free_dead(bool all) {
     State& s = st();
-    const uint64_t now = texture_frame_no();
+    const uint64_t now = texture_frame_no(), done = vk_timeline_completed();
     for (size_t i = 0; i < s.dead.size();) {
-        if (all || now - s.dead[i].frame > 4) {
+        if (all || (now - s.dead[i].frame > 4 && s.dead[i].value && done >= s.dead[i].value)) {
             s.dead[i].free();
             s.dead[i] = std::move(s.dead.back());
             s.dead.pop_back();
@@ -594,6 +682,16 @@ bool make_pipelines(bool hdr) {
 /// or its picture at the output's size
 bool there_still(uint32_t id, uint64_t noted) { return !texture_destroyed_since(id, noted); }
 bool there_still(const Camera& cam) { return there_still(cam.color_id, cam.noted) && there_still(cam.depth_id, cam.noted); }
+/// The scene's target the engine drew into before the bloom, unless that texture went since: then the pending point is
+/// dropped. (0.7.0 crash at pre_dispatch: the stale pointer read after the scene's target went with a window resize, an
+/// alt-tab or an area change while a point was still pending; RX_VK_PRE_SCENE_CHECK=0 = as before)
+bool pre_scene_alive(State& s) {
+    static const bool check = !getenv("RX_VK_PRE_SCENE_CHECK") || strcmp(getenv("RX_VK_PRE_SCENE_CHECK"), "0");
+    if (!s.pre_scene) return false;
+    if (!check || there_still(s.pre_scene_id, s.pre_scene_noted)) return true;
+    s.pre_scene = nullptr, s.pre_pending = false, s.pre_final = nullptr, s.pre_direct = false;
+    return false;
+}
 
 /// A view of a depth texture's depth alone, for sampling (made once per image); of a colour texture, its colour (the
 /// scene's target, sampled and written by temporal_pre_tonemap)
@@ -647,6 +745,158 @@ MotionMode motion_mode() {
 }
 
 using ActorPush = dlss_actor::Push;
+
+/// ((Triforce) the chain's barriers between its own passes (draw_engine): a full barrier (full_barrier), or with
+/// RX_VK_TEMPORAL_NARROW=1 one that waits only for the stages and writes of the pass before (src), for everything after.
+/// The barrier before the chain (the scene's draws, and an event's write held for it) and the one after the engine's
+/// evaluation (its library's own work) stay full either way. Off by default: a speed change measured elsewhere (mostly in
+/// an FSR 3.1 path Triforce does not have), not here
+void chain_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src, VkAccessFlags2 src_access) {
+    static const bool narrow = env_switch("RX_VK_TEMPORAL_NARROW") > 0;
+    if (!narrow) return full_barrier(cmd);
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = src, b.srcAccessMask = src_access;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1, di.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &di);
+}
+// ---- (Triforce) copies of one model paired by place, not by draw order ----
+// The game draws some models more than once a frame (the four Gossip Stones by the Temple of Time: one skinned model drawn
+// four times, by two models, in another order from frame to frame), and a draw was paired with the frame before's by its
+// n-th draw of its model (dlss_actor::key): a stone took its neighbour's pose (or stored positions) as its own frame
+// before, and its motion pointed at the neighbour: frame generation drew a stone part way to the next one, doubled or
+// smeared. A skinned draw's place (its origin plus its bones' mean translation, read as the draw was submitted) now pairs
+// the copies of its model (dlss_actor::pair_by_place), for both motion sources: the bones (actor_motion) and the stored
+// positions (capture_motion, the default), whose skinned draws have their place read at the draw for it
+// (note_skinned_place). A draw without a place (not skinned, or not readable) pairs by its n-th as before, unless that one
+// of the frame before is already another's by place. A copy of a model that had copies with a place the frame before, and
+// none within the reach, gets the camera's motion for that frame.
+// RX_VK_DLSS_ACTOR_PLACE=0: by draw order alone, as before. RX_VK_DLSS_ACTOR_REACH=<world units a second> (60): how far a
+// copy may move and still pair with itself, times the time between the two frames (1/60 to 1/30 s): at most 2 units at the
+// default, under the stones' 2.3 spacing (past it, draw order pairs a row of stones each with its neighbour again).
+bool place_pairing() {
+    static const bool on = env_switch("RX_VK_DLSS_ACTOR_PLACE") != 0;
+    return on;
+}
+
+/// (Triforce) Copies without a place (not skinned: trees, rocks, pieces of ground) of a model drawn more than once get the
+/// camera's motion (capture_motion, dlss_actor::unsure_copies): by their n-th draw, one took its neighbour's positions as its
+/// own frame before whenever the game drew them in another order, and frame generation drew it part way to the neighbour.
+/// RX_VK_DLSS_COPY_ORDER=1: by their n-th draw, as before
+bool copy_order() {
+    static const bool on = [] {
+        const bool v = env_switch("RX_VK_DLSS_COPY_ORDER") > 0;
+        if (v) logf("vk: actor motion: copies without a place pair by draw order (RX_VK_DLSS_COPY_ORDER=1)");
+        return v;
+    }();
+    return on;
+}
+
+/// This upscale's reach (dlss_actor::place_reach), the time since the last one's taken
+float pairs_reach(State& s) {
+    static const float speed = [] {
+        const char* e = getenv("RX_VK_DLSS_ACTOR_REACH");
+        if (!e || !*e) return 60.0f;
+        char* end = nullptr;
+        const float v = strtof(e, &end);
+        const bool ok = end != e && !*end && std::isfinite(v) && v >= 0.0f;
+        logf("vk: actor motion: copies of a model pair within %g world units a second (RX_VK_DLSS_ACTOR_REACH=%s%s)",
+             ok ? (double)v : 60.0, e, ok ? "" : ": not a number of 0 or more, so the default");
+        return ok ? v : 60.0f;
+    }();
+    const auto taken = std::chrono::steady_clock::now();
+    const double between = s.pairs_time == std::chrono::steady_clock::time_point{}
+                               ? 1.0 / 60.0 : std::chrono::duration<double>(taken - s.pairs_time).count();
+    s.pairs_time = taken;
+    return dlss_actor::place_reach(speed, between);
+}
+
+/// Which of the frame before's draws each of this frame's pairs with. keys[i]: this frame's draw's key (dlss_actor::key),
+/// placed[i] and places[i * 3]: its place when it has one (left out: not of the scene's depth, so not paired); then: the
+/// frame before's draws with a place. Out: look[i], the frame before's key to take (has[i] 0: none, the camera's motion).
+/// by_origin[i]: its place is its object's origin (not skinned): unsure[i] is then set when its pair is not a sure one
+/// (dlss_actor::ambiguous_by_place), or its model had no copy with a place the frame before (nothing to pair by): the camera's
+/// motion for it, as for any copy without a place of a model with copies
+void pair_copies(const std::vector<uint64_t>& keys, const std::vector<char>& placed, const std::vector<float>& places,
+                 const std::vector<char>& by_origin, const std::vector<State::PlacedBefore>& then, float reach,
+                 std::vector<uint64_t>& look, std::vector<char>& has, std::vector<char>& unsure) {
+    const size_t n = keys.size();
+    look.assign(keys.begin(), keys.end());
+    has.assign(n, 1);
+    unsure.assign(n, 0);
+    if (!place_pairing()) return;
+    // ((Triforce, 12-03) by model, flat: the frame before's copies and this frame's placed draws sorted by model (stable: each
+    // model's in the order they came, as before), each model's runs paired; the arrays kept from frame to frame. As an
+    // unordered_map of models, four vectors each, and a map of the keys taken, a frame took hundreds of allocations: with
+    // DLSS, ~30% of capture_motion's time was the heap (his spot). The same pairs: each model is paired alone)
+    struct ThenE { uint64_t model; uint32_t at; };   // (then's index)
+    struct NowE { uint64_t model; uint32_t i; };      // (the draw's index)
+    static thread_local std::vector<ThenE> te;
+    static thread_local std::vector<NowE> ne;
+    static thread_local std::vector<dlss_actor::Placed> c_now, c_then;
+    static thread_local std::vector<uint64_t> c_key, by_place;
+    static thread_local std::vector<char> decided, paired;
+    static thread_local FlatMap<uint64_t, char> taken;   // (the frame before's draws paired by place: not another's by n-th too)
+    te.clear(), ne.clear();
+    for (size_t k = 0; k < then.size(); k++) te.push_back({then[k].key >> 8, (uint32_t)k});
+    if (te.empty()) {   // (none had a place the frame before: by draw order, as before)
+        for (size_t i = 0; i < n; i++) unsure[i] = placed[i] && by_origin[i];
+        return;
+    }
+    std::stable_sort(te.begin(), te.end(), [](const ThenE& a, const ThenE& b) { return a.model < b.model; });
+    const auto then_of = [&](uint64_t model) {   // (the model's run in te: [lo, hi))
+        auto lo = std::lower_bound(te.begin(), te.end(), model, [](const ThenE& e, uint64_t m) { return e.model < m; });
+        auto hi = lo;
+        while (hi != te.end() && hi->model == model) ++hi;
+        return std::make_pair(lo, hi);
+    };
+    decided.assign(n, 0), by_place.assign(n, 0), paired.assign(n, 0);
+    capture_tables::empty_for_next(taken);
+    for (size_t i = 0; i < n; i++) {
+        if (!placed[i]) continue;
+        const uint64_t model = keys[i] >> 8;
+        const auto r = then_of(model);
+        if (r.first == r.second) {   // (its model had no copy with a place the frame before: by its n-th, a guess for a copy by origin)
+            unsure[i] = by_origin[i];
+            continue;
+        }
+        ne.push_back({model, (uint32_t)i});
+        decided[i] = 1;
+    }
+    std::stable_sort(ne.begin(), ne.end(), [](const NowE& a, const NowE& b) { return a.model < b.model; });
+    for (size_t a0 = 0; a0 < ne.size();) {
+        const uint64_t model = ne[a0].model;
+        size_t a1 = a0;
+        while (a1 < ne.size() && ne[a1].model == model) a1++;
+        const auto r = then_of(model);
+        c_now.clear(), c_then.clear(), c_key.clear();
+        for (size_t a = a0; a < a1; a++) {
+            const size_t i = ne[a].i;
+            c_now.push_back({{places[i * 3], places[i * 3 + 1], places[i * 3 + 2]}, (int)(keys[i] & 0xff)});
+        }
+        for (auto it = r.first; it != r.second; ++it) {
+            const State::PlacedBefore& p = then[it->at];
+            c_then.push_back({{p.place[0], p.place[1], p.place[2]}, (int)(p.key & 0xff)});
+            c_key.push_back(p.key);
+        }
+        const std::vector<int> pairs = dlss_actor::pair_by_place(c_now, c_then, reach);
+        const std::vector<char> doubtful = dlss_actor::ambiguous_by_place(c_now, c_then, pairs);
+        for (size_t a = 0; a < pairs.size(); a++)
+            if (by_origin[ne[a0 + a].i] && doubtful[a]) unsure[ne[a0 + a].i] = 1;
+        for (size_t a = 0; a < pairs.size(); a++)
+            if (pairs[a] >= 0) {
+                const size_t i = ne[a0 + a].i;
+                by_place[i] = c_key[pairs[a]], paired[i] = 1, taken[c_key[pairs[a]]] = 1;
+            }
+        a0 = a1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (decided[i]) look[i] = by_place[i], has[i] = paired[i];
+        else has[i] = taken.find(keys[i]) == nullptr;
+    }
+}
 
 /// The redraws' layout, once: the cameras' buffer and the scene's depth (pushed), and the vertex stage's push constants (the
 /// bones' Push, the stored positions' CapturePush in its first bytes). False: none, the motion stays the camera's
@@ -875,7 +1125,24 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, co
         if (trace) logf("vk: dlss-trace actor left out: prog %016llx vb %llx n%d bones %llx: %s", (unsigned long long)k.k.program,
                         (unsigned long long)k.k.vbuf, k.k.count, (unsigned long long)k.k.bones, why);
     };
-    for (const auto& k : skins) {
+    // ((Triforce) which of the frame before's each pairs with: copies of a model by place, pair_copies)
+    std::vector<uint64_t> keys(skins.size()), look;
+    std::vector<char> placed(skins.size(), 0), has;
+    std::vector<float> places(skins.size() * 3, 0.0f);
+    std::vector<State::PlacedBefore> then;
+    for (const auto& [key, p] : old)
+        if (p.placed && p.frame == to.last) then.push_back({key, {p.place[0], p.place[1], p.place[2]}});
+    for (size_t i = 0; i < skins.size(); i++) {
+        const State::Skin& k = skins[i];
+        keys[i] = k.key;
+        if (k.k.depth != cam.depth || k.pose.size() != dlss_actor::kPoseHead + (size_t)k.nbones * 48) continue;
+        dlss_actor::place_of(k.pose.data(), k.pose.data() + dlss_actor::kPoseHead, k.nbones, &places[i * 3]);
+        placed[i] = 1;
+    }
+    std::vector<char> no_origin(skins.size(), 0), no_unsure;   // (skinned: every place is a pose's, never unsure)
+    pair_copies(keys, placed, places, no_origin, then, pairs_reach(s), look, has, no_unsure);
+    for (size_t i = 0; i < skins.size(); i++) {
+        const State::Skin& k = skins[i];
         if (k.k.depth != cam.depth) {
             left(k, "another depth target than the scene's");
             continue;
@@ -914,13 +1181,14 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, co
             // (the camera: the scene's, as before)
             std::memcpy(here.map + at + 16, cam.view, sizeof cam.view), std::memcpy(here.map + at + 64, cam.proj, sizeof cam.proj);
         }
-        s.poses[k.key] = {at, k.nbones, now, s.pose_at};
+        s.poses[k.key] = {at, k.nbones, now, s.pose_at, placed[i] != 0, {places[i * 3], places[i * 3 + 1], places[i * 3 + 2]}};
         const uint32_t mine = at;
         at += (bytes + 15) & ~15u;
-        const auto it = old.find(k.key);
+        const auto it = has[i] ? old.find(look[i]) : old.end();
         if (!history || it == old.end() || it->second.frame != to.last || it->second.nbones != k.nbones) {
             s.actor_skipped++;
-            left(k, !history ? "no history" : it == old.end() ? "not drawn the frame before (its key)"
+            left(k, !history ? "no history" : !has[i] ? "no copy of its model the frame before within the reach (by place)"
+                    : it == old.end() ? "not drawn the frame before (its key)"
                     : it->second.frame != to.last ? "its pose is older than the frame before" : "another bone count the frame before");
             continue;
         }
@@ -973,7 +1241,11 @@ constexpr uint32_t kCaptureMostSlots = 1u << 20;    // (a draw's)
 std::vector<State::Captured> take_captures() {
     State& s = st();
     std::vector<State::Captured> c = std::move(s.captured);
-    s.captured.clear(), s.captured_models.clear();
+    s.captured.clear(), s.captured_models.clear(), capture_tables::empty_for_next(s.capture_first);
+    std::swap(s.multi_before, s.multi_now), capture_tables::empty_for_next(s.multi_now);
+    // ((Triforce, UPS-02) the next frame's list at this frame's size from its start: moved from, it grew from nothing again
+    // every frame, a dozen times over)
+    s.captured.reserve(capture_tables::room(c.size(), s.capture_tables_kept));
     // (Triforce: in stream order and named again, as the skinned draws are in actor_motion)
     stream_order::renumber(c, [](const State::Captured& k) { return k.k.stream_pos; },
                            [](State::Captured& k) -> uint64_t& { return k.key; });
@@ -1008,13 +1280,73 @@ int capture_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, 
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timed() { s.actor_ns += (std::chrono::steady_clock::now() - t0).count(); }
     } timed{s};
-    std::unordered_map<uint64_t, State::Captured> old = std::move(s.captured_before);
-    s.captured_before.clear();
+    s.captured_before.turn();   // ((Triforce, UPS-02) what the last call put is the frame before's now: before())
     // (the frame before's are of the frame the engine last drew: else a gap, and their positions are older)
     const bool old_ok = history && s.captured_frame && s.captured_frame == to.last;
     s.captured_frame = texture_frame_no();
     for (const auto& c : caps)
-        if (c.k.depth == cam.depth) s.captured_before[c.key] = c;
+        if (c.k.depth == cam.depth) s.captured_before.put(c.key, c);
+    // ((Triforce) which of the frame before's each pairs with: copies of a skinned model by place, pair_copies)
+    // ((Triforce, 12-03) the frame's arrays kept from frame to frame (one thread a frame): a dozen allocations a frame less)
+    static thread_local std::vector<uint64_t> keys, look;
+    static thread_local std::vector<char> placed, has, by_origin, origin_unsure;
+    static thread_local std::vector<float> places;
+    static thread_local std::vector<State::PlacedBefore> then;
+    keys.assign(caps.size(), 0), look.clear();
+    placed.assign(caps.size(), 0), has.clear(), by_origin.assign(caps.size(), 0), origin_unsure.clear();
+    places.assign(caps.size() * 3, 0.0f);
+    then.clear();
+    if (old_ok) then.swap(s.placed_before);   // (placed_before takes then's storage, emptied below)
+    s.placed_before.clear();
+    // ((Triforce) the copies without a skin, of a model with copies (drawn 2+ times this frame, or its 2nd the frame before),
+    // whose object's origin was read are placed by it. A model drawn once keeps its own pairing: it may move fast)
+    const bool by_place = !copy_order();   // (recorded also without history: the next frame pairs by it)
+    std::vector<char> origin_set(caps.size(), 0);
+    if (by_place) {
+        std::vector<uint64_t> scene_keys;
+        std::vector<char> readable;
+        std::vector<size_t> scene_at;
+        for (size_t i = 0; i < caps.size(); i++)
+            if (caps[i].k.depth == cam.depth && !caps[i].placed)
+                scene_keys.push_back(caps[i].key), readable.push_back(caps[i].origin_ok), scene_at.push_back(i);
+        const std::vector<char> w = dlss_actor::place_by_origin(
+            scene_keys, readable, [&](uint64_t k) { return s.captured_before.before(k) != nullptr; });
+        for (size_t j = 0; j < w.size(); j++) origin_set[scene_at[j]] = w[j];
+    }
+    for (size_t i = 0; i < caps.size(); i++) {
+        const State::Captured& c = caps[i];
+        keys[i] = c.key;
+        if (c.k.depth != cam.depth) continue;
+        if (c.placed) {
+            placed[i] = 1;
+            for (int a = 0; a < 3; a++) places[i * 3 + a] = c.place[a];
+        } else if (origin_set[i]) {
+            placed[i] = by_origin[i] = 1;
+            for (int a = 0; a < 3; a++) places[i * 3 + a] = c.origin[a];
+        }
+        if (placed[i]) s.placed_before.push_back({c.key, {places[i * 3], places[i * 3 + 1], places[i * 3 + 2]}});
+    }
+    pair_copies(keys, placed, places, by_origin, then, pairs_reach(s), look, has, origin_unsure);
+    // ((Triforce) a copy without a place of a model drawn more than once: its n-th the frame before is a guess, the camera's
+    // motion instead. dlss_actor::unsure_copies)
+    std::vector<char> unsure(caps.size(), 0);
+    if (old_ok && !copy_order()) {
+        std::vector<uint64_t> scene_keys;
+        std::vector<char> scene_placed;
+        std::vector<size_t> scene_at;
+        for (size_t i = 0; i < caps.size(); i++)
+            if (caps[i].k.depth == cam.depth)
+                scene_keys.push_back(keys[i]), scene_placed.push_back(placed[i]), scene_at.push_back(i);
+        const std::vector<char> u = dlss_actor::unsure_copies(
+            scene_keys, scene_placed, [&](uint64_t k) { return s.captured_before.before(k) != nullptr; });
+        for (size_t j = 0; j < u.size(); j++) unsure[scene_at[j]] = u[j];
+        std::unordered_set<uint64_t> then_keys;
+        for (const auto& p : then) then_keys.insert(p.key);
+        const std::vector<char> lost = dlss_actor::lost_second_copy(
+            keys, by_origin, [&](uint64_t k) { return s.captured_before.before(k) != nullptr; },
+            [&](uint64_t k) { return then_keys.count(k) != 0; });
+        for (size_t i = 0; i < caps.size(); i++) unsure[i] = unsure[i] || origin_unsure[i] || lost[i];
+    }
     // (RX_VK_DLSS_TRACE=<frames>: on vk_draw.cpp's traced frames, each stored draw left out here and why)
     static const int trace_every = env_switch("RX_VK_DLSS_TRACE");
     const uint64_t now = texture_frame_no();
@@ -1023,6 +1355,37 @@ int capture_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, 
         if (trace) logf("vk: dlss-trace capture left out: prog %016llx vb %llx ib %llx n%d: %s", (unsigned long long)c.k.program,
                         (unsigned long long)c.k.vbuf, (unsigned long long)c.k.ibuf, c.k.count, why);
     };
+    // (RX_VK_DLSS_TRACE: the 8 models with most copies placed by their object's origin: whether that origin is a place. key>>8,
+    // copies, how many differ, how many are flagged (unsure), the least and greatest distance between two of them)
+    if (trace && by_place) {
+        struct Group {
+            uint64_t model;
+            std::vector<dlss_actor::Placed> at;
+            int flagged = 0;
+        };
+        std::unordered_map<uint64_t, size_t> index;
+        std::vector<Group> groups;
+        for (size_t i = 0; i < caps.size(); i++) {
+            if (caps[i].k.depth != cam.depth || caps[i].placed || !caps[i].origin_ok) continue;   // (by origin, or over the cap)
+            const auto it = index.emplace(keys[i] >> 8, groups.size());
+            if (it.second) groups.push_back({keys[i] >> 8, {}, 0});
+            Group& g = groups[it.first->second];
+            g.at.push_back({{caps[i].origin[0], caps[i].origin[1], caps[i].origin[2]}, (int)(keys[i] & 0xff)});
+            g.flagged += old_ok && unsure[i];
+        }
+        std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.at.size() > b.at.size(); });
+        for (size_t g = 0; g < groups.size() && g < 8; g++) {
+            const bool over = groups[g].at.size() > dlss_actor::kCopyCap;   // (not paired by place: all flagged, nothing measured)
+            const dlss_actor::Spread sp = over ? dlss_actor::Spread{} : dlss_actor::origin_spread(groups[g].at);
+            if (over)
+                logf("vk: dlss-trace f%llu copy origins: model %llx copies %zu over cap (camera motion for all)%s", (unsigned long long)now,
+                     (unsigned long long)groups[g].model, groups[g].at.size(), old_ok ? "" : " (no history)");
+            else
+                logf("vk: dlss-trace f%llu copy origins: model %llx copies %zu distinct %d flagged %d gap min %g max %g%s",
+                     (unsigned long long)now, (unsigned long long)groups[g].model, groups[g].at.size(), sp.distinct, groups[g].flagged,
+                     (double)sp.min_gap, (double)sp.max_gap, old_ok ? "" : " (no history)");
+        }
+    }
     if (caps.empty() || !make_capture_pipeline()) return 0;
     struct Redraw {
         dlss_actor::CapturePush push;
@@ -1031,15 +1394,22 @@ int capture_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, 
     };
     std::vector<Redraw> draws;
     draws.reserve(caps.size());
-    for (const auto& c : caps) {
+    for (size_t i = 0; i < caps.size(); i++) {
+        const State::Captured& c = caps[i];
         if (c.k.depth != cam.depth) {
             left(c, "another depth target than the scene's");
             continue;
         }
-        const auto it = old_ok ? old.find(c.key) : old.end();
-        if (it == old.end()) {
+        if (unsure[i]) {
             s.actor_skipped++;
-            left(c, !old_ok ? "no history" : "not drawn the frame before (its key)");
+            left(c, "a copy of a model drawn more than once, with no place to pair by");
+            continue;
+        }
+        const State::Captured* const was = old_ok && has[i] ? s.captured_before.before(look[i]) : nullptr;
+        if (!was) {
+            s.actor_skipped++;
+            left(c, !old_ok ? "no history" : !has[i] ? "no copy of its model the frame before within the reach (by place)"
+                    : "not drawn the frame before (its key)");
             continue;
         }
         // (its indices where the game has them, as this recording binds them: the same as it drew with)
@@ -1052,7 +1422,7 @@ int capture_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, 
                 continue;
             }
         }
-        const State::Captured& o = it->second;
+        const State::Captured& o = *was;
         dlss_actor::CapturePush push{c.address, o.address, c.first, o.first, c.count, o.count, {}, {}};
         for (int i = 0; i < 2; i++) {
             push.jitter_now[i] = c.own ? c.jitter[i] : cam.jitter[i];
@@ -1139,14 +1509,21 @@ int capture_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, 
     }
     // (the positions the scene's draws stored: the prep pass's barrier is after them)
     if (!begin_redraw(cmd, s.capture, cam, before, to.jitter_before, reproject, rw, rh, dview, to.motion)) return 0;
+    // ((Triforce, 11-21, the upscaler audit's UPS-03) the topology, the restart and the index buffer only where a draw's
+    // differ from what the pass has set (redraw_state.h): each draw set all three before, three commands a draw of which
+    // nearly all said what was set already. RX_VK_REDRAW_STATE=0: every draw sets them, as before
+    static const bool set_every = redraw_state::every(getenv("RX_VK_REDRAW_STATE"));
+    redraw_state::Pass set;
+    set.all = set_every;
     for (const Redraw& d : draws) {   // (the same indices, base vertex and topology: VertexIndex names the same vertex)
         const CaptureDraw& k = d.c->k;
         vkCmdPushConstants(cmd, s.actor_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof d.push, &d.push);
-        vkCmdSetPrimitiveTopology(cmd, k.topology);
-        vkCmdSetPrimitiveRestartEnable(cmd, k.restart ? VK_TRUE : VK_FALSE);
+        if (redraw_state::topology(set, (uint32_t)k.topology)) vkCmdSetPrimitiveTopology(cmd, k.topology);
+        if (redraw_state::restart(set, k.restart)) vkCmdSetPrimitiveRestartEnable(cmd, k.restart ? VK_TRUE : VK_FALSE);
         if (k.itype != dlss_actor::kNoIndices) {
             const VkIndexType type = k.itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : k.itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-            vkCmdBindIndexBuffer(cmd, d.ib.buffer, d.ib.offset, type);
+            if (redraw_state::index(set, (uint64_t)d.ib.buffer, (uint64_t)d.ib.offset, (uint32_t)type))
+                vkCmdBindIndexBuffer(cmd, d.ib.buffer, d.ib.offset, type);
             vkCmdDrawIndexed(cmd, (uint32_t)k.count, 1, 0, k.base_vertex, 0);
         } else {
             vkCmdDraw(cmd, (uint32_t)k.count, 1, (uint32_t)k.base_vertex, 0);
@@ -1233,6 +1610,7 @@ void drop_all() {
         }
     s.poses.clear(), s.skins.clear(), s.model_bones.clear();
     s.captured.clear(), s.captured_models.clear(), s.captured_before.clear(), s.index_ranges.clear();
+    s.capture_first.clear(), s.multi_now.clear(), s.multi_before.clear();
     s.capture_used = 0, s.captured_frame = 0;
     if (!s.depth_views.empty()) {
         auto old = std::move(s.depth_views);
@@ -1265,20 +1643,37 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     // (only a size the gameplay upscale's output can come from: 1 to 3 times smaller. A smaller target with a camera (the
     // pause screen's model views, a reflection) is never the scene; one this size that is not either is left by the checks
     // below: the format, the camera's own size and perspective, the largest in the frame, and the upscale's input)
-    if (!color0 || !depth || !camera || camera_size < 0x230 || !temporal_scene_size(width, height)) return;
-    // (AMD FSR 3.1 before the bloom keeps the camera here too: the point is found from the scene's target)
-    if (!temporal_scene_format(color0->format) || !(temporal_wanted() || pre_wanted(ur::GAME))) return;
+    // ((Triforce, 11-23) Evil HD's ambient occlusion with no upscaler: the upscale's output is never seen, so any size; the
+    // largest of the frame with its own camera still wins below)
+    const bool ao_only = evil_hd_now() && !temporal_wanted() && !pre_wanted(ur::GAME);
+    if (!color0 || !depth || !camera || camera_size < 0x230) return;
+    // ((Triforce) a ReShade preset that reads the depth (reshade/fx_runtime.cpp), whatever the Upscaler: the scene by the same
+    // checks, at a size its picture can come from (that picture's, as the preset last ran on it). Without one, as before)
+    const bool fx = reshade::depth_requested.load(std::memory_order_relaxed) &&
+                    dlss_checks::scene_size_fits(width, height, st().reshade_w.load(std::memory_order_relaxed),
+                                                 st().reshade_h.load(std::memory_order_relaxed));
+    if (!temporal_scene_size(width, height) && !fx && !ao_only) return;
+    // (AMD FSR 3.1 before the bloom keeps the camera here too: the point is found from the scene's target; and while Evil HD
+    // is on: its ambient occlusion reads the depth, vk_aa.cpp ao_after)
+    const bool own = (temporal_wanted() || pre_wanted(ur::GAME) || evil_hd_now()) &&
+                     (!fx || ao_only || temporal_scene_size(width, height));
+    if (!temporal_scene_format(color0->format) || !(own || fx)) return;
     State& s = st();
     std::lock_guard lk(s.mu);
     const uint64_t now = texture_frame_no();
-    if (s.cam.valid && s.cam.frame == now && (uint64_t)width * height <= (uint64_t)s.cam.width * s.cam.height)
-        return;   // (the largest one of the frame wins)
+    // (the largest one of the frame wins)
+    const bool own_take = own && !(s.cam.valid && s.cam.frame == now && (uint64_t)width * height <= (uint64_t)s.cam.width * s.cam.height);
+    const ReshadeDepth& fd = s.reshade_depth;
+    const bool fx_take = fx && !(fd.texture && fd.frame == now && (uint64_t)width * height <= (uint64_t)fd.width * fd.height);
+    if (!own_take && !fx_take) return;
     float c[0x230 / 4];
     if (!memory_read_as_submitted(camera, c, sizeof c)) return;
     // (the target's size at 0x120; the projection at 0x70, its w row (0, 0, -1, 0) at 0xa0)
     if (c[0x120 / 4] != (float)width || c[0x124 / 4] != (float)height || c[0xa0 / 4] != 0.0f || c[0xa4 / 4] != 0.0f ||
         c[0xa8 / 4] != -1.0f || c[0xac / 4] != 0.0f)
         return;
+    if (fx_take) s.reshade_depth = {depth, width, height, depth->id, texture_destroyed_count(), now};
+    if (!own_take) return;
     Camera& k = s.cam;
     std::memcpy(k.current, c + 0x30 / 4, sizeof k.current);
     std::memcpy(k.view, c, sizeof k.view), std::memcpy(k.proj, c + 0x70 / 4, sizeof k.proj);
@@ -1292,6 +1687,91 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     upscale_lod_scene(width, height);   // ((Triforce, S8) this frame's scene size for the texture LOD bias: vk_draw.cpp)
 }
 
+/// ((Triforce) reshade/fx_runtime.cpp) The scene's depth for a ReShade preset that reads it, as a depth-only view: this frame's
+/// (or the one before's: a present between replay batches moves the frame on), still there, single-sampled, sampleable and of
+/// the picture's shape. Null otherwise: the preset then does not run that frame. Says why once per reason
+VkImageView temporal_reshade_depth(uint32_t width, uint32_t height) {
+    State& s = st();
+    s.reshade_w.store(width, std::memory_order_relaxed), s.reshade_h.store(height, std::memory_order_relaxed);
+    std::lock_guard lk(s.mu);
+    const ReshadeDepth& scene = s.reshade_depth;
+    static const char* previous = nullptr;
+    const auto missing = [](const char* reason) -> VkImageView {
+        if (reason != previous) previous = reason, logf("vk: ReShade: waiting for the gameplay depth (%s)", reason);
+        return VK_NULL_HANDLE;
+    };
+    if (!scene.texture || texture_frame_no() - scene.frame > 1) return missing("no scene this frame");
+    if (!there_still(scene.id, scene.noted)) return missing("its depth target went");
+    Texture* depth = scene.texture;
+    if (!depth->image || !(depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+        depth->samples != VK_SAMPLE_COUNT_1_BIT || depth->width != scene.width || depth->height != scene.height)
+        return missing("its depth target cannot be sampled");
+    if (!dlss_checks::scene_size_fits(scene.width, scene.height, width, height) ||
+        std::abs(double(scene.width) / width - double(scene.height) / height) > 0.02)
+        return missing("the depth does not cover the picture");
+    const VkImageView view = depth_view(depth);
+    if (!view) return missing("no depth-only view");
+    depth->last_frame = texture_frame_no();
+    depth->last_value = std::max(depth->last_value, vk_retirement_value());
+    return view;
+}
+
+namespace {
+std::atomic<uint64_t> sun_frame{0};          // (the frame the sun was last read in; 0 never)
+std::atomic<uint32_t> sun_bits[3] = {0, 0, 0};   // (its direction, as float bits)
+}  // namespace
+void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width, uint32_t layer) {
+    // (once a frame: the light's view is the same for every cascade draw of a frame)
+    const uint64_t now = texture_frame_no();
+    if (!camera || camera_size < 0x70 || sun_frame.load(std::memory_order_relaxed) == now) return;
+    float c[28];
+    if (!memory_read_as_submitted(camera, c, sizeof c)) return;
+    // (a rotation: three rows of length 1, at right angles; else not the light's view, as the full-screen draws' blocks are)
+    const auto dot3 = [&](int i, int j) { return c[i * 4] * c[j * 4] + c[i * 4 + 1] * c[j * 4 + 1] + c[i * 4 + 2] * c[j * 4 + 2]; };
+    for (int i = 0; i < 3; i++)
+        if (std::fabs(dot3(i, i) - 1.0f) > 0.01f) return;
+    if (std::fabs(dot3(0, 1)) > 0.01f || std::fabs(dot3(0, 2)) > 0.01f || std::fabs(dot3(1, 2)) > 0.01f) return;
+    // (and the light's projection after it (rows 3 to 6) an orthographic one, its last row (0, 0, 0, 1): the sun's, a
+    // direction; a lantern's or a spotlight's shadow map is a perspective one, (0, 0, -1, 0) there, and is not the sun)
+    if (c[24] != 0.0f || c[25] != 0.0f || c[26] != 0.0f || c[27] != 1.0f) return;
+    for (int k = 0; k < 3; k++) { uint32_t u; memcpy(&u, &c[8 + k], 4); sun_bits[k].store(u, std::memory_order_relaxed); }
+    const uint64_t was = sun_frame.exchange(now, std::memory_order_relaxed);
+    static std::atomic<int> told{0};
+    if (!was || (told.load(std::memory_order_relaxed) < 40 && now % 600 == 0)) {
+        told.fetch_add(1, std::memory_order_relaxed);
+        logf("vk: Evil HD: the sun's direction (%.3f, %.3f, %.3f) from the shadow cascades (%u, layer %u, frame %llu)", (double)c[8],
+             (double)c[9], (double)c[10], width, layer, (unsigned long long)now);
+    }
+}
+
+bool temporal_ao_camera(uint32_t width, uint32_t height, TemporalAoCamera* out) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    const Camera cam = s.cam;
+    // (this frame's camera or the last one's: the parallel replay can record the composition before the scene's draws are told)
+    if (!cam.depth || !cam.frame || texture_frame_no() - cam.frame > 1 || !there_still(cam)) return false;
+    if (cam.width != width || cam.height != height || cam.depth->width != width || cam.depth->height != height ||
+        !(cam.depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || cam.depth->samples != VK_SAMPLE_COUNT_1_BIT ||
+        !(cam.depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+        return false;
+    fsr3_math::Camera c;
+    if (!fsr3_math::camera_from_projection(cam.proj, c)) return false;
+    const VkImageView v = depth_view(cam.depth);
+    if (!v) return false;
+    out->depth = v;
+    // (camera_from_projection gives the factors for FSR's reversed copy when the game's runs the other way: undone here, the
+    // shader flipping d instead)
+    out->a = c.device_to_view_depth[0], out->b = c.device_to_view_depth[1], out->flip = c.flip_depth;
+    out->inv_p00 = c.device_to_view_depth[2], out->inv_p11 = c.device_to_view_depth[3];
+    out->near_z = c.near_plane, out->far_z = c.far_plane;
+    memcpy(out->view, cam.view, sizeof out->view), memcpy(out->proj, cam.proj, sizeof out->proj);
+    const uint64_t seen = sun_frame.load(std::memory_order_relaxed);
+    // (the game redraws its sun shadows only now and then where nothing moves: the direction kept for 30 s, it turns slowly)
+    out->sun_ok = seen && texture_frame_no() - seen < 1800;
+    for (int k = 0; k < 3; k++) { const uint32_t u = sun_bits[k].load(std::memory_order_relaxed); memcpy(&out->sun[k], &u, 4); }
+    return true;
+}
+
 bool temporal_scene_size(uint32_t width, uint32_t height) {
     const State& s = st();
     // ((Triforce, FSR3-03) or, while AMD FSR 3.1 upscales, the scene its own inputs take (vk_fsr3_inputs.cpp scene_size): in
@@ -1302,17 +1782,21 @@ bool temporal_scene_size(uint32_t width, uint32_t height) {
            (fsr3_wanted() && fsr3_inputs::scene_size(width, height));
 }
 
-uint32_t temporal_jitter_size(int axis) {
-    // (RX_VK_DLSS_JITTER=0: none. 0 too once no engine has drawn for a while: the camera as the game has it)
+MkwVkJitter temporal_jitter_sample() {
+    // (RX_VK_DLSS_JITTER=0: none. None too once no engine has drawn for a while: the camera as the game has it)
     static const bool off = env_switch("RX_VK_DLSS_JITTER") == 0;
     State& s = st();
     const int mode = temporal_mode();
-    if (off || mode == ur::GAME) return 0;
+    if (off || mode == ur::GAME) return {};
     const uint64_t last = s.last_frame.load(std::memory_order_relaxed);
-    if (s.engines[engine_slot(mode)].failed.load(std::memory_order_relaxed) || !last || texture_frame_no() - last > 30)
-        return 0;
-    if (axis == 2) return s.jitter_phases.load(std::memory_order_relaxed);
-    return axis ? s.jitter_h.load(std::memory_order_relaxed) : s.jitter_w.load(std::memory_order_relaxed);
+    if (s.engines[slot_index(mode)].failed.load(std::memory_order_relaxed) || !last || texture_frame_no() - last > 30)
+        return {};
+    return s.jitter.read(texture_frame_no());
+}
+
+uint32_t temporal_jitter_size(int axis) {
+    const MkwVkJitter sample = temporal_jitter_sample();
+    return axis == 2 ? sample.phases : axis ? sample.height : sample.width;
 }
 
 int temporal_status(char* b, size_t n) {
@@ -1386,8 +1870,52 @@ void temporal_idle() {
     s.holding = !s.dead.empty();
 }
 
+// ((Triforce) the place of the skinned draw being recorded on this thread, for its stored positions (temporal_capture_draw
+// takes it for the same draw, which vk_draw.cpp describes after skin_check): pair_copies)
+struct SkinPlace {
+    bool ok = false;
+    uint64_t stream_pos = 0, vbuf = 0, program = 0;
+    int count = 0;
+    float place[3]{};
+};
+static thread_local SkinPlace skin_place;
+
+/// (Triforce) The stored positions' motion: a skinned draw's place read as the draw was submitted (its origin at the object's
+/// 0x40 and the bones its vertices use), for its stored draw to pair with its model's copies by (pair_copies)
+static void note_skinned_place(const SkinnedDraw& k) {
+    skin_place.ok = false;
+    if (!place_pairing() || !temporal_capture_wanted()) return;
+    if (!k.depth || !k.bones || k.bones_size < 48 || !k.object || k.object_size < 0x4c) return;
+    State& s = st();
+    uint32_t nbones = 0;
+    {
+        std::lock_guard lk(s.mu);
+        const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, 0);
+        uint32_t used;
+        if (auto* mb = s.model_bones.find(model)) used = mb->second;
+        else {
+            if (s.model_bones.size() > 4096) s.model_bones.clear();
+            s.model_bones[model] = used = bones_used(k);
+        }
+        nbones = (uint32_t)std::min<uint64_t>(used, std::min<uint64_t>(k.bones_size / 48, 280));
+    }
+    if (!nbones) return;
+    thread_local std::vector<uint8_t> bones;
+    bones.resize((size_t)nbones * 48);
+    uint8_t origin[12];
+    if (!memory_read_as_submitted(k.object + 0x40, origin, sizeof origin) ||
+        !memory_read_as_submitted(k.bones, bones.data(), bones.size()))
+        return;
+    dlss_actor::place_of(origin, bones.data(), nbones, skin_place.place);
+    skin_place.stream_pos = k.stream_pos, skin_place.vbuf = k.vbuf, skin_place.program = k.program, skin_place.count = k.count;
+    skin_place.ok = true;
+}
+
 const char* temporal_note_skinned_draw(const SkinnedDraw& k) {
-    if (motion_mode() == kMotionCapture) return "its stored positions are drawn instead";
+    if (motion_mode() == kMotionCapture) {
+        note_skinned_place(k);
+        return "its stored positions are drawn instead";
+    }
     if (motion_mode() != kMotionBones || !temporal_motion_wanted()) return "actor motion off";
     if (!k.depth || !k.bones || k.bones_size < 48 || !k.object || k.object_size < 0x4c) return "no object buffer";
     State& s = st();
@@ -1402,12 +1930,13 @@ const char* temporal_note_skinned_draw(const SkinnedDraw& k) {
     d.k = k;
     const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, 0);
     // (only the bones its vertices use are taken: a palette holds up to 280, a model uses a few dozen)
-    auto mb = s.model_bones.find(model);
-    if (mb == s.model_bones.end()) {
+    uint32_t used;
+    if (auto* mb = s.model_bones.find(model)) used = mb->second;
+    else {
         if (s.model_bones.size() > 4096) s.model_bones.clear();
-        mb = s.model_bones.emplace(model, bones_used(k)).first;
+        s.model_bones[model] = used = bones_used(k);
     }
-    d.nbones = (uint32_t)std::min<uint64_t>(mb->second, std::min<uint64_t>(k.bones_size / 48, 280));
+    d.nbones = (uint32_t)std::min<uint64_t>(used, std::min<uint64_t>(k.bones_size / 48, 280));
     if (!d.nbones) return "its vertices use no bone (or its buffers could not be read)";
     // (its pose now, as the game submitted the draw: by the upscale the game may have written the next frame's there)
     // (and the camera it was drawn with: its view and projection, which the redraw uses for this frame's position)
@@ -1428,11 +1957,19 @@ const char* temporal_note_skinned_draw(const SkinnedDraw& k) {
 // ((Triforce, FSR3-03) AMD FSR 3.1 too, which is no engine of the chain (temporal_mode() is GAME while it upscales): its
 // inputs get the same redraws, temporal_fsr3_motion and pre_fsr3. Before, no draw stored its positions while FSR 3.1 drew,
 // and what moves by itself had the camera's motion there: Link, the others and what the game moves trailed)
-bool temporal_motion_wanted() { return temporal_wanted() || fsr3_wanted(); }
+bool temporal_motion_wanted() { return temporal_wanted() || fsr3_wanted() || temporal_fg_motion(); }
+// ((Triforce) 11-24) And AMD FSR 3.1's frame interpolation (the Frame generation by row) with no engine drawing and no FSR 3.1
+// upscaling: its inputs are made at the gameplay upscale's dispatch all the same (vk_fsr3.cpp fsr3_upscale), and the same
+// redraws give what moves by itself its own motion there. Before, it had the camera's motion alone with the game's own upscaler
+bool temporal_fg_motion() { return temporal_mode() == ur::GAME && !fsr3_wanted() && fsr3fi::frames_wanted() != 0; }
 bool temporal_capture_wanted() { return motion_mode() == kMotionCapture && temporal_motion_wanted(); }
 
 void temporal_capture_draw(const CaptureDraw& k, CaptureSlot* out) {
     *out = {};
+    // ((Triforce) the place its skinned draw had, when this is that draw: note_skinned_place)
+    const bool placed = skin_place.ok && skin_place.stream_pos == k.stream_pos && skin_place.vbuf == k.vbuf &&
+                        skin_place.program == k.program && skin_place.count == k.count;
+    skin_place.ok = false;
     if (!k.depth || k.count <= 0 || !temporal_capture_wanted()) return;
     State& s = st();
     std::lock_guard lk(s.mu);
@@ -1453,7 +1990,7 @@ void temporal_capture_draw(const CaptureDraw& k, CaptureSlot* out) {
     // buffer given out again. Left to pile up, the buffer ran out there, and was made twice as large for nothing)
     const uint64_t frame = texture_frame_no();
     if (frame > s.capture_frame + 1 || s.captured.size() >= 32768) {
-        s.captured.clear(), s.captured_models.clear();
+        s.captured.clear(), s.captured_models.clear(), s.capture_first.clear(), s.multi_now.clear(), s.multi_before.clear();
         s.capture_used = 0, s.capture_full = false;
     }
     if (s.captured.empty()) s.capture_frame = frame;
@@ -1462,17 +1999,18 @@ void temporal_capture_draw(const CaptureDraw& k, CaptureSlot* out) {
     if (k.itype != dlss_actor::kNoIndices) {
         if (k.itype < 0 || k.itype > 2 || k.count > (1 << 24)) return;
         const uint64_t at = dlss_actor::key(k.ibuf, (uint64_t)k.itype, k.count, k.restart ? 1 : 0, 0, 0);
-        auto it = s.index_ranges.find(at);
-        if (it == s.index_ranges.end()) {
+        State::IndexRange r;
+        if (auto* it = s.index_ranges.find(at)) {
+            r = it->second;
+        } else {
             if (s.index_ranges.size() > 65536) s.index_ranges.clear();
-            State::IndexRange r;
             std::vector<uint8_t> idx((size_t)k.count << k.itype);
             if (memory_read_as_submitted(k.ibuf, idx.data(), idx.size()))
                 r.ok = dlss_actor::index_range(idx.data(), k.count, k.itype, k.restart, &r.lo, &r.hi);
-            it = s.index_ranges.emplace(at, r).first;
+            s.index_ranges[at] = r;
         }
-        if (!it->second.ok) return;
-        lo = it->second.lo, hi = it->second.hi;
+        if (!r.ok) return;
+        lo = r.lo, hi = r.hi;
     }
     uint32_t first = 0, n = 0;
     if (!dlss_actor::capture_span(k.itype, k.count, k.base_vertex, lo, hi, kCaptureMostSlots, &first, &n)) return;
@@ -1506,10 +2044,42 @@ void temporal_capture_draw(const CaptureDraw& k, CaptureSlot* out) {
     }
     // (its name across frames: as the actor motion's, the n-th draw of a model this frame the n-th the frame before)
     const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, 0);
-    const int nth = s.captured_models[model >> 8]++;
+    const int nth = s.captured_models.next(model >> 8);
     State::Captured c;
     c.k = k, c.key = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, nth);
     c.address = b.address + s.capture_used, c.first = first, c.count = n;
+    if (placed) {
+        c.placed = true;
+        for (int a = 0; a < 3; a++) c.place[a] = skin_place.place[a];
+    }
+    // ((Triforce) a draw without a skin: its object's place (buffer 4: a 3x4 row-major world matrix, the translation at +0x0c,
+    // +0x1c, +0x2c; dlss_actor::object_place; the skinned draws' origin at 0x40 is not it), the place of one of the
+    // copies of its model (capture_motion decides which are). Read only for a model that has copies: its 2nd or later draw, or
+    // its 1st when it had a 2nd the frame before; its 1st otherwise is read when its 2nd shows up. Read as submitted; not
+    // readable or not a world matrix: none, and its copies then go by unsure_copies as before)
+    if (!placed && place_pairing() && !copy_order()) {
+        const auto read_origin = [](State::Captured& d) {
+            float m[12], o[3];
+            if (d.k.object && d.k.object_size >= 0x30 && memory_read_as_submitted(d.k.object, m, sizeof m) &&
+                dlss_actor::object_place(m, o)) {
+                d.origin_ok = true;
+                for (int a = 0; a < 3; a++) d.origin[a] = o[a];
+            }
+        };
+        const uint64_t group = c.key >> 8;
+        if (nth == 0) {
+            s.capture_first[group] = s.captured.size();   // (c's place in captured, pushed below)
+            if (s.multi_before.find(group)) read_origin(c);
+        } else {
+            s.multi_now[group] = 1;
+            read_origin(c);
+            const auto* first = nth == 1 ? s.capture_first.find(group) : nullptr;
+            if (first && first->second < s.captured.size()) {
+                State::Captured& f = s.captured[first->second];
+                if (f.key >> 8 == group && !f.placed && !f.origin_ok) read_origin(f);
+            }
+        }
+    }
     // (the jitter of the camera it is drawn with, as submitted: read again when the address or the captures' view changes)
     if (k.camera && k.camera_size >= 0xb0) {
         const uint64_t view = memory_capture_view();
@@ -1537,13 +2107,14 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
 /// inputs and passes, the rest of this the same; mode is then the game's own, as for the chain). RX_VK_DLSS_PRE=0: as before, in place of
 /// the upscale's dispatch, on the tone mapped picture (the name is DLSS's from before FSR came: it applies to either)
 bool pre_wanted(int mode) {
-    // (Triforce, 11-13: off until the Upscale before bloom row turns it on, read at the start; RX_VK_DLSS_PRE=0 or 1 over it)
-    static const bool on = [] {
-        const int e = env_switch("RX_VK_DLSS_PRE");
-        return e >= 0 ? e != 0 : upscale_pre_at_start != 0;
-    }();
-    // (AMD's library's FSR 3.1: not with FSR's frame interpolation on, whose inputs are made at the upscale's dispatch, as for Triforce's own)
-    return on && (ur::is_dlss(mode) || ur::is_fsr4(mode) || (mode == ur::FSR3 && fsr3fi::frames_wanted() == 0) || fsr3_pre_wanted());
+    // (Triforce, 11-13: off until the Upscale before bloom row turns it on; RX_VK_DLSS_PRE=0 or 1 over it. ((11-26) The row as
+    // applied, read each time: it was read at the start, and a change took a restart. The engines make their features
+    // again for the other kind of colour, as for another size: vk_dlss.cpp's key, temporal_rules plan_context)
+    static const int e = env_switch("RX_VK_DLSS_PRE");
+    const bool on = e >= 0 ? e != 0 : applied_upscale_pre() != 0;
+    // ((linux fork) AMD's library's FSR 3.1: not with FSR's frame interpolation on, whose inputs are made at the upscale's
+    // dispatch, as for Triforce's own; its context is made again for the other kind of colour too: ffx3_policy.h)
+    return on && (chain_engine(mode) || (mode == ur::FSR3 && fsr3fi::frames_wanted() == 0) || fsr3_pre_wanted());
 }
 
 /// The upscale's dispatch in a frame the engine drew before the bloom: the tone mapped picture into its output, nothing
@@ -1586,6 +2157,7 @@ bool pre_copy(VkCommandBuffer cmd, Texture* final, Texture* in, VkImageView in_v
 bool pre_dispatch(VkCommandBuffer cmd, int mode, Texture* in, VkImageView in_view, Texture* out, VkImageView out_view,
                   uint32_t out_level, bool learn = true) {
     State& s = st();
+    if (s.pre_pending) (void)pre_scene_alive(s);
     // (the engine drew before the bloom, and this is the scene's upscale: the tone mapped picture goes to the output as it
     // is, or is there already, drawn at the output's size)
     // (its input is the scene's own texture with the game's formats, the game packing the tone mapped picture back into it;
@@ -1602,7 +2174,7 @@ bool pre_dispatch(VkCommandBuffer cmd, int mode, Texture* in, VkImageView in_vie
     if (learn && pre_wanted(mode)) {   // (it did not: what the first draw after the scene was, for the next frame)
         if (s.pre_candidate.program && !(s.pre_candidate == s.pre_key)) {
             logf("vk: %s: before the game's bloom and tone mapping from the next frame: the first draw after the scene is "
-                 "program %016llx into %ux%u, format %d (frame %llu)", ur::is_dlss(mode) || ur::is_fsr4(mode) || mode == ur::FSR3 ? name_of(mode) : "AMD FSR 3.1",
+                 "program %016llx into %ux%u, format %d (frame %llu)", chain_drawn(mode) ? name_of(mode) : "AMD FSR 3.1",
                  (unsigned long long)s.pre_candidate.program, s.pre_candidate.width, s.pre_candidate.height,
                  (int)s.pre_candidate.format, (unsigned long long)texture_frame_no());
             s.pre_key = s.pre_candidate;
@@ -1723,6 +2295,7 @@ bool pre_fsr3(VkCommandBuffer cmd, Texture* scene, VkImageView view, uint32_t rw
     }
     full_barrier(cmd);
     s.pre_pending = true, s.pre_frame = texture_frame_no(), s.pre_scene = scene, s.pre_drawn++;
+    s.pre_scene_id = scene->id, s.pre_scene_noted = texture_destroyed_count();
     s.pre_final = nullptr, s.pre_direct = false, s.pre_miss_run = 0, s.pre_touched = false;
     s.pre_picture = {picture, ow, oh};
     return true;
@@ -1874,7 +2447,7 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
     const char* why = nullptr;
     {   // (each engine's first frame in the chain, said before its prepare: a prepare that never returns leaves no other line)
         static std::atomic<unsigned> told{0};
-        const unsigned bit = 1u << engine_slot(mode);
+        const unsigned bit = 1u << slot_index(mode);
         if (!(told.fetch_or(bit) & bit))
             logf("vk: upscaler: %s: its first frame in the chain, prepare next: render %ux%u, output %ux%u%s, %s colour (frame %llu)",
                  engine.e->name, rw, rh, dw, dh, pre ? " (before the bloom)" : "", hdr ? "HDR" : "LDR",
@@ -1913,7 +2486,7 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
         }
     }
     s.last_pose = pose, s.last_pose_time = pose_time, s.have_pose = true;
-    const bool reset = !last || now - last > 2 || present_held_last() || cut;
+    bool reset = !last || now - last > 2 || present_held_last() || cut;
     struct {
         float reproject[16];
         float jitter[2];
@@ -1932,6 +2505,7 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
     const bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    if (!motion) reset = true;   // (without a valid reprojection, prior history has no mapping to this camera)
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
     pc.size[0] = (int32_t)rw, pc.size[1] = (int32_t)rh, pc.flags = (motion ? 1 : 0) | (show_motion ? 2 : 0) | (pre ? 16 : 0);
 
@@ -1953,19 +2527,29 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
         vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
     };
     full_barrier(cmd);   // (the scene's colour and depth, written before)
-    prep();
-    full_barrier(cmd);
+    {   // ((Triforce, 12-03) the chain's parts by name in RX_VK_PASS_TIMING's report: they were its unnamed "glue")
+        GprofSpan gp(cmd, "upscaler: inputs (colour, depth, camera motion)");
+        prep();
+    }
+    chain_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);   // (prep's images)
     // (what moves by itself: the draws drawn again over the camera's motion from the positions they stored, with their own;
     // or the skinned draws from their bones (RX_VK_DLSS_ACTORS=bones))
     const RedrawTarget into{s.motion.view, last, s.last_jitter};   // (the chain's own motion, its history the engine's)
-    const int actors = motion_mode() == kMotionCapture
-                           ? capture_motion(cmd, cam, previous, pc.reproject, rw, rh, dview, motion, captures, into)
-                           : actor_motion(cmd, cam, previous, pc.reproject, rw, rh, dview, motion, into);
-    if (actors) full_barrier(cmd);
+    int actors = 0;
+    {
+        GprofSpan gp(cmd, "upscaler: own motion (draws drawn again)");
+        actors = motion_mode() == kMotionCapture ? capture_motion(cmd, cam, previous, pc.reproject, rw, rh, dview, motion, captures, into)
+                                                 : actor_motion(cmd, cam, previous, pc.reproject, rw, rh, dview, motion, into);
+        gp.items = actors;
+    }
+    if (actors)   // (the redraws into the motion: its attachment, and the poses' copies before them)
+        chain_barrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     if ((show_motion && actors) || show_own) {   // (RX_VK_DLSS_DEBUG=motion: the motion as it is now, the actors' in it)
         pc.flags = show_own ? 4 | 8 : 4;
         prep();
-        full_barrier(cmd);
+        chain_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
     }
     TemporalFrame f;
     f.color = s.color.shown(), f.depth = s.depth.shown(), f.motion = s.motion.shown(), f.output = s.output.shown();
@@ -1979,25 +2563,31 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
         logf("vk: upscaler: the scene's camera: near %.3f, far %.1f, vertical field of view %.1f degrees", cam.near_z,
              cam.far_z, cam.fov_y * 57.29578f);
     }
-    if (!engine.e->evaluate(cmd, f))   // (the network writes its output over whatever the evaluation did)
+    bool evaluated;
+    {
+        GprofSpan gp(cmd, "upscaler: the engine's evaluation");
+        evaluated = engine.e->evaluate(cmd, f);
+    }
+    if (!evaluated)   // (the network writes its output over whatever the evaluation did)
         return fail_again(engine, "its evaluation failed");   // ((Triforce, FSR4-1) not for good)
     engine.retry.succeeded();   // ((Triforce, FSR4-1) a good one: the failures in a row counted from 0 again)
     full_barrier(cmd);
     upscale_lod_note(rw, rh, ow);   // ((Triforce, S8) the texture LOD bias for the next frames' scene: vk_draw.cpp)
     // ((Triforce, S1) the Sharpness row before the HUD: NVIDIA DLSS and DLAA have no sharpening of their own here, so their
     // picture goes through AMD FSR 3.1's RCAS pass at the row's value, as FSR 3.1's own does (FSR 4 sharpens in its own
-    // dispatch). Where it cannot run (vk_fsr3.h fsr3::rcas_ok) the picture stays as it is, and the window pass sharpens it.
+    // dispatch; (Triforce) Intel XeSS has none of its own either, and goes through the same). Where it cannot run (vk_fsr3.h fsr3::rcas_ok) the picture stays as it is, and the window pass sharpens it.
     // ((Triforce) Nor over linear HDR light, before the bloom or RenoDX's RGBA16F scene: RCAS's limiter takes 1.0 for the
     // peak (sharpen_rules.h lone_rcas); there too the window pass sharpens, temporal_sharpens_3d saying so)
     VkImageView picture = s.output.view;
     const bool scene_rgba16f = in_format == VK_FORMAT_R16G16B16A16_SFLOAT;
     chain_rgba16f.store(scene_rgba16f ? 1 : 0, std::memory_order_relaxed);
-    if (ur::is_dlss(mode) && temporal_sharpness() > 0.0f && !sharpen_rules::lone_rcas(pre != nullptr, scene_rgba16f) &&
+    const bool own_rcas = ur::is_dlss(mode) || ur::is_xess(mode);
+    if (own_rcas && temporal_sharpness() > 0.0f && !sharpen_rules::lone_rcas(pre != nullptr, scene_rgba16f) &&
         !s.told_sharp_hdr)
         s.told_sharp_hdr = true, logf("vk: %s: its picture is linear HDR here (%s), which AMD's RCAS alone does not take: the "
                                       "Sharpness row sharpens at the window", engine.e->name,
                                       pre ? "before the bloom" : "RenoDX's RGBA16F scene");
-    if (ur::is_dlss(mode) && temporal_sharpness() > 0.0f && sharpen_rules::lone_rcas(pre != nullptr, scene_rgba16f) &&
+    if (own_rcas && temporal_sharpness() > 0.0f && sharpen_rules::lone_rcas(pre != nullptr, scene_rgba16f) &&
         make_image(cmd, s.sharp, VK_FORMAT_R16G16B16A16_SFLOAT, s.output.width, s.output.height) &&
         fsr3::rcas(cmd, s.output.view, s.sharp.view, s.output.width, s.output.height, temporal_sharpness())) {
         picture = s.sharp.view;
@@ -2055,6 +2645,7 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
     s.status_drawn++;
     if (pre) {
         s.pre_pending = true, s.pre_frame = now, s.pre_scene = pre, s.pre_drawn++;
+        s.pre_scene_id = pre->id, s.pre_scene_noted = texture_destroyed_count();
         s.pre_final = nullptr, s.pre_direct = false, s.pre_miss_run = 0, s.pre_touched = false;
         s.pre_picture = {picture, s.output.width, s.output.height};
         full_barrier(cmd);
@@ -2063,8 +2654,8 @@ bool chain(VkCommandBuffer cmd, int mode, Engine& engine, const Camera& cam, con
     std::memcpy(s.last_vp, cam.current, sizeof s.last_vp);
     // ((Triforce, FSR4-10) AMD FSR 4 by AMD's own rule, as FSR 3.1 (fsr3_math.h): 71 or 72 at Ultra Performance, where
     // NVIDIA's stops at 64)
-    s.jitter_w = rw, s.jitter_h = rh;
-    s.jitter_phases = ur::is_fsr4(mode) ? fsr3_math::jitter_phases(rw, dw) : (uint32_t)dlss_jitter_phases(rw, rh, dw, dh);
+    s.jitter.publish(rw, rh, ur::is_fsr4(mode) || mode == ur::FSR3 ? fsr3_math::jitter_phases(rw, dw) : (uint32_t)dlss_jitter_phases(rw, rh, dw, dh),
+                     now);
     if (s.reason) logf("vk: %s draws the upscale again (frame %llu)", engine.e->name, (unsigned long long)now);
     s.reason = nullptr;
     // (RX_VK_DLSS_DEBUG=alternate, a test's reference: every other frame the game's own upscale over the engine's, which still
@@ -2087,6 +2678,7 @@ bool temporal_pre_point(const Texture* color0, uint64_t program, bool* late) {
     if (!color0 || !pre_wanted(temporal_mode())) return false;
     State& s = st();
     std::lock_guard lk(s.mu);
+    if (s.pre_pending) (void)pre_scene_alive(s);
     // (pending from an earlier frame: that frame had no upscale's dispatch after it. Not this frame's)
     if (s.pre_pending && texture_frame_no() != s.pre_frame && color0 == s.pre_scene) s.pre_pending = false;
     if (s.pre_pending) {   // (the engine drew already: a draw into the scene now is one it did not see)
@@ -2137,8 +2729,9 @@ Texture* temporal_pre_tonemap(VkCommandBuffer cmd) {
     std::lock_guard lk(s.mu);
     const Camera cam = s.cam;
     Texture* scene = const_cast<Texture*>(cam.color);
-    // (Triforce's own AMD FSR 3.1: not one of the chain's engines, its own inputs and passes: pre_fsr3. Through AMD's library it is)
-    const bool f3 = !ur::is_dlss(mode) && !ur::is_fsr4(mode) && mode != ur::FSR3;
+    // (Triforce's own AMD FSR 3.1: not one of the chain's engines, its own inputs and passes: pre_fsr3. (linux fork) Through
+    // AMD's library it is)
+    const bool f3 = !chain_drawn(mode);
     Engine* const engine = f3 ? nullptr : &engine_of(mode);
     // (anything unexpected: nothing here, and the upscale's dispatch draws as before, on the tone mapped picture)
     if (!cam.valid || !scene || (engine && (!engine->e || engine->failed || waiting(*engine))) || !there_still(cam))
@@ -2201,7 +2794,7 @@ bool temporal_pre_dispatch(VkCommandBuffer cmd, Texture* in, VkImageView in_view
 bool temporal_pre_composite(const Texture* color0, uint32_t width, uint32_t height, TemporalRetarget* k) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    if (!s.pre_pending || s.pre_final || !s.pre_scene || !color0 || color0 == s.pre_scene) return false;
+    if (!s.pre_pending || s.pre_final || !pre_scene_alive(s) || !color0 || color0 == s.pre_scene) return false;
     if (!temporal_scene_format(color0->format) || width != s.pre_scene->width || height != s.pre_scene->height)
         return false;
     s.pre_final = color0;
@@ -2227,7 +2820,7 @@ VkImageView temporal_pre_merged(VkCommandBuffer cmd) {
     std::lock_guard lk(s.mu);
     const uint32_t ow = s.pre_picture.width, oh = s.pre_picture.height;
     // (nothing drawn into the scene since, or no copy of it: the engine's picture as it is)
-    if (!s.pre_pending || !s.pre_touched || !s.pre_scene || !s.base.image || s.base.width != s.pre_scene->width ||
+    if (!s.pre_pending || !s.pre_touched || !pre_scene_alive(s) || !s.base.image || s.base.width != s.pre_scene->width ||
         s.base.height != s.pre_scene->height)
         return s.pre_picture.view;
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;

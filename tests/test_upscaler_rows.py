@@ -50,7 +50,7 @@ def main():
     # the menu's rules are upscaler_rows.h's, checked by behaviour in test_upscaler_rows.cpp: here only that the menu uses them
     uses = {
         "row_fixed": ("ur::upscaler_fixed(", "ur::model_fixed("),
-        "row_shown": ("ur::upscaler_shown(dlss_built() || fsr4_built(), fsr3::supported() || ffx3_usable())", "ur::model_shown(dlss_built())",
+        "row_shown": ("ur::upscaler_shown(true)", "ur::model_shown(dlss_built())",   # ((Triforce) 11-24: Off runs everywhere)
                       "ur::is_dlss(up)"),
         "set_row": ("ur::step_engine(", "ur::step_resolution(", "ur::snap(", "row_fixed("),
     }
@@ -72,7 +72,8 @@ def main():
     resolution = function(menu, "const char* hn_resolution(int v, int variant) {")
     if "Sharpness to" in upscaler or "Sharpness to" in resolution or "80%" in upscaler or "upscaler()" not in resolution:
         raise SystemExit("hn_upscaler or hn_resolution: a line still asks for a Sharpness, or not for the Upscaler shown")
-    if upscaler.count("Sharpness sharpens its 3D before the HUD") != 1 or "v = ur::engine(v);" not in upscaler:
+    # ((Triforce) and Intel XeSS's line, which goes through the same RCAS)
+    if upscaler.count("Sharpness sharpens its 3D before the HUD") != 2 or "v = ur::engine(v);" not in upscaler:
         raise SystemExit("hn_upscaler: NVIDIA DLSS (and DLAA, its engine's line) does not say that Sharpness sharpens its 3D "
                          "before the HUD")
     measure = function(menu, "float measure_help(ui::Ctx& c, float width) {")
@@ -100,18 +101,44 @@ def main():
         raise SystemExit("vk_dlss.cpp: DLSS's feature is not made again for another DLSS model")
     if "upscaler_rows::dlss_preset(opts.dlss_model" not in function(dlss, "unsigned wanted_preset() {"):
         raise SystemExit("vk_dlss.cpp: the DLSS model row (and RX_VK_DLSS_PRESET over it) is not the preset asked for")
+    # ((Triforce, 11-22, the performance audit's PRESENT-36) the K row's CNN preset on a card under 7 GB: DLSS's preset and the
+    # menu's row ask the same function for the card's memory, which is 0 (K as chosen) unless RX_VK_DLSS_CNN_VRAM=1
+    wanted = function(dlss, "unsigned wanted_preset() {")
+    if ("const uint64_t vram = dlss_cnn_vram();" not in wanted
+            or "upscaler_rows::dlss_preset(opts.dlss_model, env && *env ? env : nullptr, vram)" not in wanted):
+        raise SystemExit("vk_dlss.cpp: wanted_preset does not ask dlss_cnn_vram() for the card's memory")
+    text = function(menu, "const char* tx_dlss_model(int v) {")
+    if 'if (ur::cnn_for_vram(v, dlss_cnn_vram())) return "CNN (E)";' not in text or text.index("dlss_preset_env()") > text.index("dlss_cnn_vram()"):
+        raise SystemExit("vk_menu.cpp: the DLSS model row does not read CNN (E) where DLSS draws with it, after RX_VK_DLSS_PRESET")
+    hint = function(menu, "const char* hn_dlss_model(int v, int variant) {")
+    if ("ur::cnn_for_vram(v, dlss_cnn_vram()) ? 2 : 0" not in hint or "if (variant == 2) return v == ur::MODEL_K ? cnn : nullptr;" not in hint
+            or "under 7 GB" not in hint):
+        raise SystemExit("vk_menu.cpp: the DLSS model row's help does not say why it reads CNN (E)")
+    vram = function(dlss, "uint64_t dlss_cnn_vram() {")
+    if ('static const bool on = env_switch("RX_VK_DLSS_CNN_VRAM") == 1;' not in vram or "return on ? device_vram_bytes() : 0;" not in vram
+            or dlss.index("uint64_t dlss_cnn_vram() {") < dlss.index("#else  // (no NGX SDK in this build")):
+        raise SystemExit("vk_dlss.cpp: dlss_cnn_vram is not off unless RX_VK_DLSS_CNN_VRAM=1, or not in a build without DLSS")
+    if "NVSDK_NGX_DLSS_Hint_Render_Preset_E == 5" not in feature:
+        raise SystemExit("vk_dlss.cpp: preset E's number is not checked against NVIDIA's")
+    if "uint64_t device_vram_bytes();" not in (ROOT / "gpu" / "vk" / "vk_internal.h").read_text(encoding="utf-8"):
+        raise SystemExit("vk_internal.h does not declare device_vram_bytes")
+    if "uint64_t dlss_cnn_vram();" not in (ROOT / "gpu" / "vk" / "vk_dlss.h").read_text(encoding="utf-8"):
+        raise SystemExit("vk_dlss.h does not declare dlss_cnn_vram")
+    if "| `RX_VK_DLSS_CNN_VRAM=1` |" not in (ROOT / "docs" / "development.md").read_text(encoding="utf-8"):
+        raise SystemExit("docs/development.md has no row for RX_VK_DLSS_CNN_VRAM")
     temporal = (ROOT / "gpu" / "vk" / "vk_temporal.cpp").read_text(encoding="utf-8")
-    mode = function(temporal, "int temporal_mode() {")
+    mode = function(temporal, "int temporal_mode_of(int choice, bool now) {")   # ((Triforce, 11-26) temporal_mode's, for a choice)
     if "dlss_why() != DLSS_OK" not in mode or "fsr4_why() != FSR_OK" not in mode:
         raise SystemExit("temporal_mode asks for an engine where it cannot run (DLAA or FSR 4's native AA would hold the 3D at "
                          "full scale for nothing)")
     if "std::clamp(" in mode:
         raise SystemExit("temporal_mode clamps the row's value: FSR 3.1 (3) would run on the chain")
-    if "fsr3_wanted()" not in mode:
+    if "fsr3_wanted_of(choice, now)" not in mode:
         raise SystemExit("temporal_mode runs DLSS or FSR 4 while FSR 3.1 upscales (two upscalers, two jitters)")
     fsr3 = (ROOT / "gpu" / "vk" / "vk_fsr3.cpp").read_text(encoding="utf-8")
-    # (linux fork: read in fsr3_requested, which fsr3_wanted and AMD's library share)
-    if "!temporal_env_chosen()" not in function(fsr3, "bool fsr3_requested() {") or "fsr3_requested()" not in function(fsr3, "bool fsr3_wanted() {"):
+    # (linux fork: read in fsr3_requested_of, which fsr3_wanted_of and AMD's library share)
+    if "!temporal_env_chosen()" not in function(fsr3, "bool fsr3_requested_of(int choice, bool now) {") or \
+            "fsr3_requested_of(choice, now)" not in function(fsr3, "bool fsr3_wanted_of(int choice, bool now) {"):
         raise SystemExit("fsr3_wanted: a saved FSR 3.1 drops RX_VK_DLSS / RX_VK_FSR4, which go over the row")
     chosen = function(temporal, "bool temporal_env_chosen() {")
     if "dlss_why() == DLSS_OK" not in chosen or "fsr4_why() == FSR_OK" not in chosen:

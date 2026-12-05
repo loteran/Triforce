@@ -70,9 +70,13 @@ def check_source():
     machine = (ROOT / "gpu/vk/perf_machine.cpp").read_text(encoding="utf-8")
     # (the row: the field and the key it always had, 0 to 2, off by default; 0 and 1 are Off and the counter, unchanged: no
     # options migration)
-    check('{TAB_DISPLAY, "FPS counter", &opts.show_fps, 0, 2, 1, tx_perf,' in menu,
-          "the row is not the Display tab's FPS counter, 0 to 2, on opts.show_fps (its name is its key in the options file: fps_counter)")
-    check('const char* tx_perf(int v) { return v == 1 ? "On" : v >= 2 ? "Full" : "Off"; }' in menu, "the row's values are not Off, On, Full")
+    # ((Triforce) and the levels between On and Full after them, 3 to 6: fps_levels.h; 2 is Full still)
+    check('{TAB_DISPLAY, "FPS counter", &opts.show_fps, 0, fps_levels::kMax, 1, tx_perf,' in menu,
+          "the row is not the Display tab's FPS counter, 0 to fps_levels::kMax, on opts.show_fps (its name is its key in the options file: fps_counter)")
+    levels = (ROOT / "gpu/vk/fps_levels.h").read_text(encoding="utf-8")
+    check("const char* tx_perf(int v) { return fps_levels::name(v); }" in menu and 'case kOn: return "On";' in levels and
+          'case kFull: return "Full";' in levels and 'default: return "Off";' in levels and "kOff = 0, kOn = 1, kFull = 2" in levels,
+          "the row's values are not Off, On, Full (then the levels between On and Full)")
     check("show_fps" not in block(menu, "const char* ini_key(const Row& r) {"), "the row's key is no longer its name's")
     check(re.search(r"\n    int show_fps = 0;", menu_h) is not None, "the overlay is not off by default")
     # ((Triforce, options_version 7) the Display tab's Overlay group, after RenoDX's rows)
@@ -83,8 +87,19 @@ def check_source():
     # an open menu (its BringWindowToDisplayBack): draw_menu draws it over its dim, before its pages; the game tab's header over
     # it; (Triforce, 11-19) over the Mods entry's Quit dialog and its dim instead. tests/test_fps_overlay_order.py runs
     # menu_record for the order)
-    for name in ("void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) {",
-                 "void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h) {"):
+    # ((Triforce, 11-22) the window's frames by draw_overlays, what shows asked by showing_now (menu_record's, and N64 Classic's
+    # menu_tv_layer's: m the options' own screens' context, under its TV when it takes them; the panel with them under the game
+    # tab's header and the Mods entry, the counter over it all)
+    showing = block(menu, "Showing showing_now() {")
+    check("s.fps = opts.show_fps && !s.start;" in showing, "the counter's and the panel's switch is not the row (showing_now)")
+    record = block(menu, "void draw_overlays(uint32_t w, uint32_t h, const Showing& s, ImDrawList* under) {")
+    check("const bool full = s.fps && opts.show_fps == 2;" in record and "if (s.open) draw_menu(m, full && !over_row);" in record and
+          "if (full) draw_perf(s.game_tab || s.mods_row ? m : c);" in record and "if (full && over_row) draw_perf(c);" in record and
+          "if (s.fps && !full) draw_fps(c, (s.open && page != kModsRowPage) || s.game_tab);" in record,
+          "Full does not draw the panel alone, under the menu (draw_overlays)")
+    check(record.index("if (full) draw_perf(") < record.index("if (s.game_tab) draw_game_tab(m);"), "the game tab's header is not over the panel")
+    check(record.count("draw_perf(") == 2, "the panel is drawn more than under the menu and over the Mods entry's dialog")
+    for name in ("void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h) {",):
         record = block(menu, name)
         check("const bool fps = opts.show_fps && !start;" in record or "const bool fps = opts.show_fps && !startup_on.load(std::memory_order_acquire);" in record,
               "the counter's and the panel's switch is not the row")
@@ -108,8 +123,10 @@ def check_source():
 
     # (nothing measured unless the row is on Full: the frame times, the sample, the machine's sampler)
     note = block(menu, "void menu_note_frame(bool game_frame, int shown) {")
-    check(re.search(r"if \(game_frame && opts\.show_fps == 2\) \{[^}]*perf_stats::note\(perf_ring, prof_now\(\)\);", note) is not None,
-          "frame times are written while the overlay is not on Full")
+    # ((Triforce) on Full and the levels past On, which show the frame times too: fps_levels.h measures)
+    check(re.search(r"if \(game_frame && fps_levels::measures\(opts\.show_fps\)\) \{[^}]*perf_stats::note\(perf_ring, prof_now\(\)\);", note) is not None
+          and "inline bool measures(int v) { return v == kFull || shows_time(v); }" in (ROOT / "gpu/vk/fps_levels.h").read_text(encoding="utf-8"),
+          "frame times are written while the overlay is not on Full or a level that shows them")
     check(menu.count("perf_stats::note(") == 1, "frame times are written somewhere else too")
     tick = menu[menu.index("void menu_tick()"):menu.index("void menu_record(")]
     check("if (opts.show_fps == 2) perf_sample(shown, game);" in tick and menu.count("perf_sample(") == 2, "the panel's numbers are read while it is not shown")
@@ -157,7 +174,7 @@ def check_source():
             'cell(v.frame[3], "%.2f ms", f.shader_ms);', 'cell(v.frame[4], "%.1f per frame", f.uploads);',
             'c.dim = perf_machine::cell_text(c.t, sizeof c.t, fmt, x);',
             'present_sizes.load(std::memory_order_relaxed)', 'set(2, perf_upscaling_text(t, sizeof t));', 'set(3, tx_aa(opts.aa));',
-            'perf_rate_text(tx_fps_cap(opts.fps_cap), t, sizeof t);', 'set(5, tx_onoff(opts.vsync));', 'set(6, tx_ultrawide(opts.ultrawide));',
+            'perf_rate_text(tx_fps_cap(opts.fps_cap), t, sizeof t);', 'set(5, tx_onoff(opts.vsync));', 'set(6, shape_now(opts.ultrawide));',
             'sscanf(tx_output_res(opts.output_res), "%ux%u", &ow, &oh) == 2 && oh) snprintf(t, sizeof t, "%up", oh);', 'set(8, tx_hdr(opts.hdr));',
             'set(9, perf_framegen_text(t, sizeof t));', 'perf_title(v.title, sizeof v.title);'):
         check(needle in sample, "the panel's text is not NX2navi's, or not from where it is measured: " + needle)
@@ -231,8 +248,9 @@ def check_source():
     for fn in ("void dry_mark_written(NvnState& s, bool compute, bool first) {", "bool dry_temporal_dispatch(NvnState& s) {"):
         check("note_wait(t0, st_shader_wait_us);" in block(draw_c, fn), "the dry pass's translation waits are not counted (%s)" % fn[:fn.index("(")])
     # (every place that counts a wait counts it into one of the two: none adds to the waits by itself; every jobs_wait counted)
+    # ((Triforce, 11-22, PIPE-30) the fourth Shader wait: draw()'s bounded wait for a translating program, RX_VK_TRANSLATE_WAIT_MS)
     check(draw_c.count("st_wait_us.fetch_add") == 1 and draw_c.count("st_waits.fetch_add") == 1 and "st_waits++" not in draw_c and
-          draw_c.count("note_wait(t0, st_pipe_wait_us)") == 1 and draw_c.count("note_wait(t0, st_shader_wait_us)") == 3 and
+          draw_c.count("note_wait(t0, st_pipe_wait_us)") == 1 and draw_c.count("note_wait(t0, st_shader_wait_us)") == 4 and
           draw_c.count("note_wait(t0, into)") == 1, "a wait is counted outside note_wait")
     waits = re.findall(r"\n[^\n/]*\bjobs_wait\([^)]*\);[^\n]*\n([^\n]*)", draw_c)
     check(len(waits) == 4 and all("note_wait(t0, " in nxt for nxt in waits), "a jobs_wait in vk_draw.cpp is not timed into a wait counter: %r" % waits)
@@ -290,7 +308,8 @@ def check_source():
           "the panel's text size is not baked at once when it changes")
     check("ImFont* font = c.f.body ? c.f.body : c.f.strong;   // (draw_perf's)" in block(menu, "void bake_perf(const ui::Ctx& c, float px) {") and
           "ImFont* font = c.f.body ? c.f.body : c.f.strong;" in draw, "the panel's glyphs are baked in another font than draw_perf's")
-    check(record.index("prebake(c);") < record.index("if (open) draw_menu(c, full && !over_row);"), "the bake is not before the drawing")
+    overlays = block(menu, "void draw_overlays(uint32_t w, uint32_t h, const Showing& s, ImDrawList* under) {")   # ((11-22) the drawing's)
+    check(overlays.index("prebake(c);") < overlays.index("if (s.open) draw_menu(m, full && !over_row);"), "the bake is not before the drawing")
     check("if (r == kPerfFG && !v.fg) continue;" in draw, "the FG row shows without frame generation")
     check("if (v.setting[i][0]) label(kPerfSetting[i])" in draw, "a setting without a value is not left out")
     # (no panel of its own making: the options' plate, separator and font; the game's art read at run time from the player's
@@ -302,7 +321,7 @@ def check_source():
     names = names[:names.index("};")]
     for art in ("SystemCaptionBg_00", "OptionSeparateMark_00", "SystemLine_03"):
         check('"%s"' % art in names, "the options' %s is not read from the player's game files" % art)
-        check('art("%s")' % art in ui_h, "vk_ui.h does not draw with %s" % art)
+        check('skin("%s")' % art in ui_h, "vk_ui.h does not draw with %s" % art)   # ((Triforce) the game's look's art: skin
     check("const ImVec2 b(std::floor(c.w - ui::lu(c, 30))" not in draw, "the panel is still the old one at the right edge, halfway down")
     # (see-through: the plate at the share the options dim the game by; text and dividers whole)
     check("constexpr float kPerfOpacity = ui::kDimAlpha / 255.0f;" in menu, "the panel's opacity is not the options' dim")
@@ -374,6 +393,8 @@ const char* fsr4_version = "";
 namespace mkwvk::dlssg { int multiplier() { return dlss_mult; } }
 namespace fsr4fg { bool offered_known() { return fsr4_known; } const char* version() { return fsr4_version; } }
 namespace fsr3fi { unsigned frames_wanted() { return fsr3 ? 1 : 0; } }
+enum { kMakerFsr3 = 2 };
+int framegen_maker() { return fsr3 ? kMakerFsr3 : 0; }   // ((Triforce) 11-24: who made the last frames, vk_framegen.h)
 bool framegen_on() { return fg_on; }
 const char* tx_framegen(int v) { static const char* t[] = {"Off", "Auto", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "2x"}; return t[v]; }
 int upscaler() { return up; }
@@ -401,7 +422,7 @@ int main() {
             "Off|0",                        # (the row at 2x, where frame generation cannot run: not by the row)
             "NVIDIA DLSS 3x|1",             # (DLSS frame generation at 3x, whatever the row)
             "NVIDIA DLSS 2x|1",
-            "AMD FSR 3.1|1",
+            "AMD FSR 3.1, 2x|1",            # ((Triforce) 11-24: the Frame generation by row, with the row's value)
             "AMD FSR 4 library (4.0.2)|1",  # (NX2navi's fg4_label, with the version AMD's library runs)
             "AMD FSR 4 library|1",
             "Triforce's own, 2x|1",         # (AMD FSR 4 set where AMD's library cannot: the renderer's own at 2x)

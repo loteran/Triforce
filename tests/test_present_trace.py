@@ -49,6 +49,14 @@ static void hos_log(const char *fmt, ...) { (void)fmt; }
 static uint64_t hos_ticks(void) { return 0; }
 static int fps_max(void) { return 60; }   /* (nn_vi.c's Frame rate cap: the console's 60 here) */
 static int64_t steady_period(int64_t base, int64_t now) { (void)now; return base; }   /* ((Triforce) the Steady frame rate row off) */
+static void movie_pace_decide(void) {}             /* ((Triforce, 11-22, PRESENT-30) no movie plays here: paced by the cap) */
+static int pace_fps(void) { return fps_max(); }
+/* ((Triforce, 11-22, N64 Classic, step 7) its rate (nn_vi.c's, host/n64_pace.h's rule): none here, so the interval is as it
+   was; tests/test_n64_pace.py runs it */
+static int n64_rate;
+static int n64_pace_interval(int rate, int interval) { return rate > 0 ? 1 : interval; }
+void hos_bench_present(int64_t now) { (void)now; }   /* (benchmark mode's note of each present: not on here) */
+static int64_t present_phases[4];   /* ((Triforce) nn_vi.c's: no phases given here, 0 in every row */
 '''
 
 SUFFIX = r'''
@@ -87,6 +95,7 @@ def main():
     args = parser.parse_args()
     source = (args.source / "host/nn_vi.c").read_text(encoding="utf-8")
     helper = block(source, "static void present_trace(") if "static void present_trace(" in source else ""
+    helper += "\n" + block(source, "static int cmp_i64_desc(")   # (the 1% low's sort, which the cut-out present calls)
     actual = block(source, "void hos_vi_native_presented(")
     states = []
     with tempfile.TemporaryDirectory(prefix="present-trace-") as tmp:

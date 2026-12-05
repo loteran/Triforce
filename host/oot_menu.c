@@ -14,6 +14,7 @@
    HOS_MENU_TRACE=1: the focus changes, the screens and what the mouse does logged. */
 #include "hos.h"
 #include "guest_bounds.h"   /* ((Triforce) hos_range_ok: set_item_key's buffer) */
+#include "oot_title_movie.h"   /* ((Triforce) oot_menu_screen_tick: a menu open over the title's filled movie) */
 /* (Triforce) The game's own Options screen (the layout SystemOption_00; the title's Options and the pause menu's are the one
    screen), by its vtable (HOS_MENU_TRACE in a headless run, 2026-11-10: the screen of 15 entries that starts to run when
    Options is chosen, from the title and from the pause menu alike, and stops with Back; L and R do nothing on it). While
@@ -28,14 +29,13 @@
 #define PAUSE_SCREEN_VTABLE 0x84c0baa8ULL
 #define OPTIONS_FROM_PAUSE_NS 500000000LL   /* (the pause menu's last update, at most this long before the Options' first) */
 void rx_option_set(int id, int value);   /* rx_backend.c */
-#if defined(_WIN32) && !defined(HOS_OOT_MENU_NO_MOUSE)   /* (the macro: tests/test_oot_menu_mouse.py builds the other half on Windows) */
-#include <windows.h>
-#include <ctype.h>
-#include <stdio.h>
+/* ((Triforce, 11-22) Both halves': the guest reads, a screen's list of entries and its buttons' boxes, and benchmark mode's
+   presses through the start's screens (bench_menu). Without them the Linux half pressed nothing, and the benchmark stood
+   on the title screen (#bug-tracker, 11-21). The mouse, Quit and Mods are the first half's (Windows and Linux) */
 #include <stdlib.h>
 #include <string.h>
-#include "../gpu/vk/vk_api.h"   /* (HOS_MOUSE_*) */
 #include "hos_bench.h"   /* ((Triforce, 11-19) benchmark mode) */
+void hos_hid_tap(const char *press);   /* (nn_hid.c) */
 
 /* A guest read, of the pointers the game's objects hold: inside the guest's space (below 1 MB: a null pointer's), it is
    read as the lifted code reads it; a page there not committed yet is committed on the touch (mkw_glue.c
@@ -50,6 +50,95 @@ static uint64_t peek64(uint64_t a) {
     uint64_t v = 0;
     return peek(a, &v, 8) ? v : 0;
 }
+
+/* the screen's list of entries: fn(entry, button) for each, at most max */
+static int each_entry(uint64_t screen, int max, void (*fn)(int i, uint64_t entry, uint64_t button, void *arg), void *arg) {
+    const uint64_t head = screen + 136;
+    int32_t off = 0;
+    peek(screen + 156, &off, 4);
+    uint64_t node = peek64(screen + 144);
+    int i = 0;
+    for (; node && node != head && i < max; i++) {
+        const uint64_t entry = node - (uint64_t)(int64_t)off;
+        if (fn) fn(i, entry, peek64(entry + 24), arg);
+        node = peek64(node + 8);
+    }
+    return i;
+}
+
+typedef struct { float x0, y0, x1, y1; } Rect;
+/* The button's boxes (button+0x58, 0xb0 apart). The first is its hit box: its global matrix at +0x28 (3 x 4, by column:
+   the translation at +0x4c, +0x50; the layout's units, moving with a page as it slides; all 0 while its page is not shown)
+   and its rectangle at +0x84 (x, y, w, h, about the box's origin). The second is centred on the slot's picture (its
+   translation at +0xfc, +0x100; its own rectangle a fixed 700 x 700). A few slots' hit boxes cover only a side of the
+   picture (Pa_ItemIcon_05: 100 wide on the right of a slot 260 wide, its centre 80 to the right of the picture's): such
+   a box is mirrored about the picture's centre and both taken */
+static int button_rect(uint64_t button, Rect *r) {
+    float m[12], b[4], c[2];
+    const uint64_t box = peek64(button + 0x58);
+    if (!peek(box + 0x28, m, sizeof m) || !peek(box + 0x84, b, sizeof b)) return 0;
+    const float sx = m[0], sy = m[4], tx = m[9], ty = m[10];
+    if (!(sx > 1e-3f) || !(sy > 1e-3f) || !(b[2] > 0) || !(b[3] > 0)) return 0;
+    r->x0 = tx + sx * b[0], r->x1 = tx + sx * (b[0] + b[2]);
+    r->y0 = ty + sy * b[1], r->y1 = ty + sy * (b[1] + b[3]);
+    float s2;
+    if (peek(box + 0xd8, &s2, 4) && s2 > 1e-3f && peek(box + 0xfc, c, sizeof c)) {
+        const float w = r->x1 - r->x0, h = r->y1 - r->y0, cx = (r->x0 + r->x1) / 2, cy = (r->y0 + r->y1) / 2;
+        if (c[0] - cx < w && cx - c[0] < w && c[1] - cy < h && cy - c[1] < h) {   /* (the picture's centre near the box) */
+            const float x0 = 2 * c[0] - r->x1, x1 = 2 * c[0] - r->x0, y0 = 2 * c[1] - r->y1, y1 = 2 * c[1] - r->y0;
+            if (x0 < r->x0) r->x0 = x0;
+            if (x1 > r->x1) r->x1 = x1;
+            if (y0 < r->y0) r->y0 = y0;
+            if (y1 > r->y1) r->y1 = y1;
+        }
+    }
+    return 1;
+}
+
+/* ((Triforce, 11-19) benchmark mode, host/hos_bench.c: the start's screens pressed through as each gets a focused button. The
+   file select is left on the file it opens on, the newest (its entries are a carousel's places, not files: focusing one by
+   its place loaded another file in a lab run) */
+typedef struct { int index, state; } BenchLook;
+static void bench_entry(int i, uint64_t entry, uint64_t button, void *arg) {
+    (void)entry;
+    BenchLook *l = (BenchLook *)arg;
+    uint8_t state = 0;
+    if (peek(button + 56, &state, 1) && state > l->state) l->index = i, l->state = state;
+}
+static void bench_menu(Ctx *c, uint64_t screen, uint64_t vt) {
+    (void)c;
+    BenchLook l = {-1, 0};
+    const int n = each_entry(screen, 64, bench_entry, &l);
+    int entry = -1;
+    if (hos_bench_menu(screen, vt, 1, l.index, n, &entry) == HOS_BENCH_MENU_PRESS_A) hos_hid_tap("0:A/120");
+}
+/* ((Triforce) the System tab's Skip title screen row, host/oot_autoload.c: the same screens pressed through the same way,
+   A on the focused button. hos_oot_autoload_wants is 0 for the whole run once the row is known Off, the default: nothing of
+   the screen is read then) */
+int hos_oot_autoload_wants(void);
+int hos_oot_autoload_menu(uint64_t vt, int focused_entry);
+static void autoload_menu(uint64_t screen, uint64_t vt) {
+    BenchLook l = {-1, 0};
+    each_entry(screen, 64, bench_entry, &l);
+    if (hos_oot_autoload_menu(vt, l.index)) hos_hid_tap("0:A/120");
+}
+
+#if !defined(HOS_OOT_MENU_NO_MOUSE)   /* (the macro: tests/test_oot_menu_mouse.py builds the other half. Linux runs this half too: the
+   System page's Mods and Quit entries (Quit Game / Restart Game: gpu/vk/vk_menu.cpp end_game, whose WM_CLOSE and WM_APP + 9
+   host/posix/display_sdl.c hos_posix_post_message takes as the Insert menu's). Its mouse bridges are inert there: no free
+   mouse in the game's menus, keyboard and pads only) */
+#include <windows.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../gpu/vk/vk_api.h"   /* (HOS_MOUSE_*) */
+#include "input_movie.h"         /* ((Triforce) MovieMenu: an input recording's menu choices, host/input_movie.c) */
+void hos_input_movie_menu(int kind, uint64_t screen, uint64_t button, const char *key);
+int hos_input_movie_menu_take(uint64_t screen, MovieMenu *out);
+void hos_input_movie_menu_done(int met);
+int hos_input_movie_playing(void);
+
 /* a printable C string at a (else "-") */
 static const char *text_at(uint64_t a, char *buf, size_t cap) {
     if (!peek(a, buf, cap - 1)) return "-";
@@ -72,21 +161,6 @@ static uint64_t focused_button;   /* (the last pane f_802ed660 was handed) */
 static uint64_t asked;   /* (the button the mouse asked the focus for, until it has it) */
 static int page_now = -1;   /* (the shown page: 0 Collection, 1 Equipment, 2 Items, 3 System; L and R step through them) */
 
-/* the screen's list of entries: fn(entry, button) for each, at most max */
-static int each_entry(uint64_t screen, int max, void (*fn)(int i, uint64_t entry, uint64_t button, void *arg), void *arg) {
-    const uint64_t head = screen + 136;
-    int32_t off = 0;
-    peek(screen + 156, &off, 4);
-    uint64_t node = peek64(screen + 144);
-    int i = 0;
-    for (; node && node != head && i < max; i++) {
-        const uint64_t entry = node - (uint64_t)(int64_t)off;
-        if (fn) fn(i, entry, peek64(entry + 24), arg);
-        node = peek64(node + 8);
-    }
-    return i;
-}
-
 /* the game's focus setter on a button (on the game's thread, at a screen's update) */
 static int set_focus(Ctx *c, uint64_t screen, uint64_t button) {
     A64Fn fn = a64_lookup(0x8088ffc0ULL);
@@ -97,6 +171,7 @@ static int set_focus(Ctx *c, uint64_t screen, uint64_t button) {
     fn(c);
     const int r = (int)(c->x[0] & 1);
     *c = saved;
+    hos_input_movie_menu(1, screen, button, NULL);   /* ((Triforce) HOS_INPUT_RECORD: the mouse's focus change, given again in a replay) */
     return r;
 }
 
@@ -165,6 +240,7 @@ static int set_item_key(Ctx *c, uint64_t screen, const char *key) {
     c->x[0] = screen, c->x[1] = screen + 760, c->x[30] = 0;
     fn(c);
     *c = saved;
+    hos_input_movie_menu(2, screen, 0, key);   /* ((Triforce) HOS_INPUT_RECORD: the mouse's item choice) */
     return 1;
 }
 
@@ -229,6 +305,7 @@ static void focus_locked(uint64_t screen, uint64_t pane, uint64_t lr) {
 void hos_mouse_game_menu(void);   /* (display.c) */
 void hos_mouse_game_menu_gone(void);
 int hos_mouse_game_pointer(int *x, int *y, int *w, int *h, uint32_t *pressed, int *wheel);
+void rx_screen_point(int *x, int *y, int w, int h);   /* (rx_backend.c: N64 Classic's TV's curve) */
 void hos_hid_tap(const char *press);   /* (nn_hid.c) */
 void hos_hid_stick(int lx, int ly, int rx, int ry, int hold_ms);
 void hos_hid_drag(int dx, int dy, int right);   /* (nn_hid.c: as the camera's mouse; the left stick or the right) */
@@ -253,6 +330,13 @@ int hos_oot_options_front(void) {
     const LONG64 t = InterlockedCompareExchange64(&options_seen_ns, 0, 0);
     return t && (LONG64)hos_now_ns() - t < 200000000LL;
 }
+/* ((Triforce, 11-30) the pause menu's screen updated within 200 ms, as hos_oot_options_front for the Options': it stops while
+   the Options screen is over it (OPTIONS_FROM_PAUSE_NS) and when the pause menu closes. nn_hid.c compare_to_play */
+static volatile LONG64 pause_seen_ns;
+int hos_oot_pause_front(void) {
+    const LONG64 t = InterlockedCompareExchange64(&pause_seen_ns, 0, 0);
+    return t && (LONG64)hos_now_ns() - t < 200000000LL;
+}
 /* (Triforce) the renderer is told of the Options screen (its tabs over the header): HOS_OPTIONS_TABS=0 keeps it untold */
 static int options_tabs_on(void) {
     static int tabs = -1;
@@ -270,11 +354,27 @@ static int map_floors(int *cur, int *top, int *bottom) {
     return *cur >= *bottom && *cur <= *top;
 }
 
-typedef struct { float x0, y0, x1, y1; } Rect;
 /* (Key Items' items, in their grid's order: item_found puts the page's own positions of them in) */
 static const char *const item_keys[9] = {"Item_Medal_Shadow", "Item_Medal_Light", "Item_Medal_Forest", "Item_Stone_Forest",
                                          "Item_Stone_Fire", "Item_Stone_Water", "Item_Medal_Spirit", "Item_Medal_Water",
                                          "Item_Medal_Fire"};
+/* ((Triforce) a replay's checks of what its file names, before the game is called with it: hos_oot_menu_tick) */
+typedef struct { uint64_t button; int found; } ButtonFind;
+static void button_found(int i, uint64_t entry, uint64_t button, void *arg) {
+    (void)i, (void)entry;
+    ButtonFind *b = arg;
+    b->found |= button && button == b->button;
+}
+static int screen_has_button(uint64_t screen, uint64_t button) {   /* (one of the screen's list's buttons now) */
+    ButtonFind b = {button, 0};
+    each_entry(screen, 400, button_found, &b);
+    return b.found;
+}
+static int item_key_known(const char *key) {   /* (one of Key Items' items) */
+    for (int i = 0; i < 9; i++)
+        if (!strcmp(key, item_keys[i])) return 1;
+    return 0;
+}
 static void item_found(const char *key, float x, float y, void *arg) {
     struct { int *found; float *x, *y; } *a = arg;
     for (int i = 0; i < 9; i++) {
@@ -285,9 +385,6 @@ static void item_found(const char *key, float x, float y, void *arg) {
             *a->found |= 1 << i, a->x[i] = x, a->y[i] = y;
     }
 }
-/* a button's rectangle in the layout's units (0 when it has none or is hidden) */
-static int button_rect(uint64_t button, Rect *r);
-
 typedef struct { float x, y; uint64_t hit; float area; int n; uint64_t button[128]; Rect rect[128]; } Hit;
 static void shown_entry(int i, uint64_t entry, uint64_t button, void *arg) {
     (void)i, (void)entry;
@@ -444,7 +541,10 @@ static void item_choice_tick(void) {
 }
 
 static void mouse_tick_locked(Ctx *c, uint64_t screen) {
+    /* a left press on a panel page, its click at the release (below) */
+    static int ldown, ldrag, lx0, ly0, llx, lly;
     if (peek64(screen) == ITEM_CHOICE_VTABLE) {
+        ldown = ldrag = 0;
         item_choice_tick();
         return;
     }
@@ -452,7 +552,12 @@ static void mouse_tick_locked(Ctx *c, uint64_t screen) {
     int px, py, w, h, wheel;
     uint32_t pressed;
     const int got = hos_mouse_game_pointer(&px, &py, &w, &h, &pressed, &wheel);
-    if (!got) return;
+    if (!got) {   /* (outside the window or under the Insert menu: a release there is not seen, so no click on return) */
+        ldown = ldrag = 0;
+        return;
+    }
+    /* ((Triforce, 11-22, N64 Classic) the game's screens under its TV's curve: the cursor where the curve showed them) */
+    rx_screen_point(&px, &py, w, h);
     const int hidden = got == 2;   /* (the cursor hidden while the pad is in use: the wheel only, no pointing) */
     const int pause = screen == pause_screen_now();
     const float scale = 3840.0f / (float)w > 2160.0f / (float)h ? 3840.0f / (float)w : 2160.0f / (float)h;
@@ -471,7 +576,6 @@ static void mouse_tick_locked(Ctx *c, uint64_t screen) {
        Key Items' stones are): a drag there turns it, off the buttons; the page's slots at the left (to x about 100),
        the tabs above (y 900), the prompts below (-960) */
     const int item_model = pause && page_now == 2, pan = page >= 0 || item_model;
-    static int ldown, ldrag, lx0, ly0, llx, lly;
     if (pan) {
         const int held = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         const int was_down = ldown;
@@ -621,7 +725,7 @@ static void mouse_tick_locked(Ctx *c, uint64_t screen) {
     if (moved && !hit.hit && !rx_option(HOS_OPT_MODS_SELECTED, 0)) {
         const int onto = mods_entry_hit(hit.x, hit.y) ? 1 : quit_entry_hit(hit.x, hit.y) ? 4 : 0;
         if (onto) rx_option_set(HOS_OPT_MODS_ENTER, onto);
-        if (onto && trace) hos_log("menu: mouse (%.0f, %.0f): onto the %s entry", hit.x, hit.y, onto == 1 ? "Mods" : "Quit");
+        if (onto && trace) hos_log("menu: mouse (%.0f, %.0f): onto the %s entry", hit.x, hit.y, onto == 1 ? "Mods (the title's: Quit Game)" : "Quit");
     }
     /* hover: the focus to the button under the mouse, only as it moves (the pad keeps the focus it moved) */
     int just = 0;
@@ -810,34 +914,6 @@ static void mouse_tick_locked(Ctx *c, uint64_t screen) {
     if (pressed & HOS_MOUSE_RIGHT) hos_hid_tap("0:B/80");
 }
 
-/* The button's boxes (button+0x58, 0xb0 apart). The first is its hit box: its global matrix at +0x28 (3 x 4, by column:
-   the translation at +0x4c, +0x50; the layout's units, moving with a page as it slides; all 0 while its page is not shown)
-   and its rectangle at +0x84 (x, y, w, h, about the box's origin). The second is centred on the slot's picture (its
-   translation at +0xfc, +0x100; its own rectangle a fixed 700 x 700). A few slots' hit boxes cover only a side of the
-   picture (Pa_ItemIcon_05: 100 wide on the right of a slot 260 wide, its centre 80 to the right of the picture's): such
-   a box is mirrored about the picture's centre and both taken */
-static int button_rect(uint64_t button, Rect *r) {
-    float m[12], b[4], c[2];
-    const uint64_t box = peek64(button + 0x58);
-    if (!peek(box + 0x28, m, sizeof m) || !peek(box + 0x84, b, sizeof b)) return 0;
-    const float sx = m[0], sy = m[4], tx = m[9], ty = m[10];
-    if (!(sx > 1e-3f) || !(sy > 1e-3f) || !(b[2] > 0) || !(b[3] > 0)) return 0;
-    r->x0 = tx + sx * b[0], r->x1 = tx + sx * (b[0] + b[2]);
-    r->y0 = ty + sy * b[1], r->y1 = ty + sy * (b[1] + b[3]);
-    float s2;
-    if (peek(box + 0xd8, &s2, 4) && s2 > 1e-3f && peek(box + 0xfc, c, sizeof c)) {
-        const float w = r->x1 - r->x0, h = r->y1 - r->y0, cx = (r->x0 + r->x1) / 2, cy = (r->y0 + r->y1) / 2;
-        if (c[0] - cx < w && cx - c[0] < w && c[1] - cy < h && cy - c[1] < h) {   /* (the picture's centre near the box) */
-            const float x0 = 2 * c[0] - r->x1, x1 = 2 * c[0] - r->x0, y0 = 2 * c[1] - r->y1, y1 = 2 * c[1] - r->y0;
-            if (x0 < r->x0) r->x0 = x0;
-            if (x1 > r->x1) r->x1 = x1;
-            if (y0 < r->y0) r->y0 = y0;
-            if (y1 > r->y1) r->y1 = y1;
-        }
-    }
-    return 1;
-}
-
 /* ---- (Triforce) The Mods entry under a game list's last button: the pause menu's System page (Save, Load, Options,
    Special Actions, Title Screen: its buttons left of the Basic Controls panel, x under 0) and the title's list (by its
    screen's vtable). Each frame such a list runs the renderer is told its last button's box and whether the game's cursor
@@ -850,6 +926,12 @@ extern volatile LONG64 hos_present_count;   /* (display.c: the game's own presen
 static Rect mods_entry;                 /* (the entry's box, as the renderer draws it: under the last button by the pitch) */
 static Rect quit_entry;                 /* ((Triforce, 11-19) Quit's, under Mods by the pitch; empty on the title's list */
 static volatile LONG64 mods_entry_ns;
+/* ((Triforce) the owner: "move the mod tab and the save select tab to the top left of the screen ... Add a quit game option
+   below the Options tab". On the title the entry under the list's last button is Quit Game now, and Mods and Save Select are
+   tabs at the picture's top left, drawn and clicked in the renderer (gpu/vk/vk_menu.cpp draw_title_tabs, title_tabs.h): the
+   list last told of was the title's */
+static volatile LONG mods_entry_title;
+int hos_save_files_on(void);            /* ((Triforce) host/save_files.c: the title has its Save Select tab then) */
 typedef struct { Rect r[16]; uint64_t b[16]; int n, pause; } ModsList;
 static void mods_list_entry(int i, uint64_t entry, uint64_t button, void *arg) {
     (void)i, (void)entry;
@@ -934,6 +1016,21 @@ static void mods_list_tick(uint64_t screen, int title, ModsCall *call) {
     const Rect r = l.r[last];
     const float pitch = (l.r[above].y0 + l.r[above].y1) / 2 - (r.y0 + r.y1) / 2;
     if (!(pitch > 20 && pitch < 600)) return;
+    /* ((Triforce, 11-20) the owner: "it should be synced with the timing of the other button ui so it seamlessly moves and
+       disappears with them". How much of the button the game shows is in its box beside its matrix (+0x78, a float, 0 to
+       1: the lab's probe of the title's list read 0 for the 1.5 s the list runs before it shows, a rise over a second
+       as the title opens, 1 to 0 in one frame as Options is chosen, and the 15-frame rise as the list comes back). The
+       renderer drew the entry by a clock of its own from the first frame the list ran: a second and a half before the
+       game's buttons, and 150 ms and a fade after they had gone. It is told the game's own amount now, each frame.
+       Anything but a number from 0 to 1 there: all of it, as before) */
+    float alpha = 1.0f;
+    if (!peek(peek64(l.b[last] + 0x58) + 0x78, &alpha, 4) || !(alpha >= 0.0f && alpha <= 1.0f)) alpha = 1.0f;
+    if (trace && !title) {   /* ((Triforce, 11-26) HOS_MENU_TRACE: the System list's buttons' amount as it changes, and its frame: how the
+                                pause menu closes, the owner's Mods and Quit left on the game after it) */
+        static float told = -1.0f;
+        if (alpha != told) hos_log("menu: mods entry: the System list's buttons at %.3f (present %lld)", alpha,
+                                   (long long)InterlockedCompareExchange64(&hos_present_count, 0, 0)), told = alpha;
+    }
     /* The button's state byte (+56) is its focus animation's: 0 none, 1 coming, 3 focused, 2 going. While Mods has the
        cursor the game gets no input (nn_hid.c) and its last button is let go (mods_held, above) */
     uint8_t state = 0;
@@ -964,7 +1061,19 @@ static void mods_list_tick(uint64_t screen, int title, ModsCall *call) {
            on it) The entry only while the game's cursor is on this list (its focus controller's entry is this screen's), or
            Mods has the cursor */
         int pend = 0;
-        if (!mods_cursor_button(screen, &pend) && !mods_held.button) return;
+        if (!mods_cursor_button(screen, &pend) && !mods_held.button) {
+            static int64_t left_told;   /* ((Triforce, 11-26) HOS_MENU_TRACE: the game's cursor gone from the System list, once a run of it */
+            if (trace && !title && now - left_told > 500000000LL)
+                hos_log("menu: mods entry: the game's cursor left the System list (its buttons at %.3f, present %lld)", alpha,
+                        (long long)InterlockedCompareExchange64(&hos_present_count, 0, 0));
+            if (!title) left_told = now;
+            /* ((Triforce, 11-20) the game's buttons are hidden too (Options or the Load list opened over the title: their
+               alpha goes to 0 on that frame): said, not left to the renderer's 150 ms without a report, so the entry
+               goes on the frame they do. With the buttons still showing (the cursor between two of them for a frame) it
+               is not said, and the entry stays as before) */
+            if (alpha <= 0.0f) rx_option_set(HOS_OPT_MODS_LIST, 0);
+            return;
+        }
     }
     /* (coming or there; 2 is its focus going to another button. Let go for Mods, it is still the game's cursor's place) */
     const int focused = state == 1 || state == 3 || (mods_held.button && mods_held.button == l.b[last]);
@@ -978,8 +1087,12 @@ static void mods_list_tick(uint64_t screen, int title, ModsCall *call) {
         const float mx = (r.x0 + r.x1) / 2, my = (r.y0 + r.y1) / 2 - pitch;
         mods_entry = (Rect){mx - 550, my - pitch / 2, mx + 550, my + pitch / 2};
     }
+    /* ((Triforce) the title's list has the one entry, Quit Game: Save Select, a pitch under it before, is a tab at the top
+       left now, as Mods is (hos_oot_title_tabs) */
     quit_entry = title ? (Rect){0, 0, 0, 0} : (Rect){r.x0, r.y0 - 2 * pitch, r.x1, r.y1 - 2 * pitch};
-    InterlockedExchange64(&mods_entry_ns, (LONG64)now);
+    InterlockedExchange(&mods_entry_title, title);
+    if (alpha >= 0.5f) InterlockedExchange64(&mods_entry_ns, (LONG64)now);   /* (the mouse's: an entry not shown yet is not there to click) */
+    rx_option_set(HOS_OPT_MODS_ALPHA, (int)(alpha * 1000.0f + 0.5f));
     rx_option_set(HOS_OPT_MODS_X0, (int)r.x0), rx_option_set(HOS_OPT_MODS_X1, (int)r.x1);
     rx_option_set(HOS_OPT_MODS_Y0, (int)r.y0), rx_option_set(HOS_OPT_MODS_Y1, (int)r.y1);
     rx_option_set(HOS_OPT_MODS_PITCH, (int)pitch);
@@ -1000,6 +1113,14 @@ int hos_oot_mods_down(void) {
     if ((LONG64)hos_now_ns() - t < 80000000LL) return 1;
     const LONG64 presents = InterlockedCompareExchange64(&hos_present_count, 0, 0) - InterlockedCompareExchange64(&mods_last_present, 0, 0);
     return presents >= 0 && presents <= 1;
+}
+/* ((Triforce) The title's tabs are there to choose: the title's list was told of with its buttons shown within the last
+   second (as a click on its entry counts). 0 no; else 1, and 2 too while the save files are on (Save Select is one of them).
+   nn_hid.c: a test's scripted X or Y there is the tab's; display.c: a left click there is the renderer's to look at */
+int hos_oot_title_tabs(void) {
+    const LONG64 t = InterlockedCompareExchange64(&mods_entry_ns, 0, 0);
+    if (!t || (LONG64)hos_now_ns() - t >= 1000000000LL || !InterlockedCompareExchange(&mods_entry_title, 0, 0)) return 0;
+    return 1 | (hos_save_files_on() ? 2 : 0);
 }
 static int quit_entry_hit(float x, float y) {
     const LONG64 t = InterlockedCompareExchange64(&mods_entry_ns, 0, 0);
@@ -1050,27 +1171,10 @@ static Seen *screen_seen(uint64_t screen, int64_t now) {
     return free_one;
 }
 
-/* ((Triforce, 11-19) benchmark mode, host/hos_bench.c: the start's screens pressed through as each gets a focused button. The
-   file select is left on the file it opens on, the newest (its entries are a carousel's places, not files: focusing one by
-   its place loaded another file in a lab run) */
-typedef struct { int index, state; } BenchLook;
-static void bench_entry(int i, uint64_t entry, uint64_t button, void *arg) {
-    (void)entry;
-    BenchLook *l = (BenchLook *)arg;
-    uint8_t state = 0;
-    if (peek(button + 56, &state, 1) && state > l->state) l->index = i, l->state = state;
-}
-static void bench_menu(Ctx *c, uint64_t screen, uint64_t vt) {
-    (void)c;
-    BenchLook l = {-1, 0};
-    const int n = each_entry(screen, 64, bench_entry, &l);
-    int entry = -1;
-    if (hos_bench_menu(screen, vt, 1, l.index, n, &entry) == HOS_BENCH_MENU_PRESS_A) hos_hid_tap("0:A/120");
-}
-
 void hos_oot_menu_tick(Ctx *c, uint64_t screen) {
     if (!screen) return;
     if (trace < 0) trace = getenv("HOS_MENU_TRACE") != NULL;
+    oot_menu_screen_tick(peek64(screen));   /* ((Triforce) the screen's class, each frame it runs: oot_title_movie.h) */
     const int64_t now = hos_now_ns();
     AcquireSRWLockExclusive(&seen_lock);
     Seen *me = screen_seen(screen, now);
@@ -1086,7 +1190,7 @@ void hos_oot_menu_tick(Ctx *c, uint64_t screen) {
        (kept for the run; a run begins after 200 ms with no Options frame, as hos_oot_options_front's) */
     static int64_t pause_ran_ns;   /* (under seen_lock) */
     static int options_from_pause;
-    if (peek64(screen) == PAUSE_SCREEN_VTABLE) pause_ran_ns = now;
+    if (peek64(screen) == PAUSE_SCREEN_VTABLE) pause_ran_ns = now, InterlockedExchange64(&pause_seen_ns, (LONG64)now);
     if (me->options) {
         const LONG64 was = InterlockedCompareExchange64(&options_seen_ns, 0, 0);
         if (!was || now - was >= 200000000LL) options_from_pause = pause_ran_ns && now - pause_ran_ns < OPTIONS_FROM_PAUSE_NS;
@@ -1141,13 +1245,30 @@ void hos_oot_menu_tick(Ctx *c, uint64_t screen) {
     const uint64_t vt_now = me->vt;
     ReleaseSRWLockExclusive(&seen_lock);
     if (focus_now && hos_bench_on()) bench_menu(c, screen, vt_now);   /* ((Triforce, 11-19) benchmark mode: the start's screens) */
+    else if (focus_now && hos_oot_autoload_wants()) autoload_menu(screen, vt_now);   /* ((Triforce) the Skip title screen row) */
     mods_call(c, &mods_now);
     if (gone) hos_mouse_game_menu_gone();
-    if (mine) mouse_tick(c, screen);
+    /* ((Triforce) HOS_INPUT_PLAY: the mouse is the recording's here, not the player's: its focus changes and item choices
+       given at the frame they were made at, on their screen; its clicks and scrolls are the recording's pad. The file's
+       button is a guest address: the game's setter gets it only when it is one of this screen's buttons now (a screen's
+       buttons can be made again while it lives, and a recording of another build names others), and an item key only when
+       it is one of the page's items; any other, or one the setter is not there for or refuses, is counted as not met.
+       Nothing played: one atomic load) */
+    if (hos_input_movie_playing()) {
+        MovieMenu m;
+        while (hos_input_movie_menu_take(screen, &m)) {
+            int met;
+            if (m.kind == 1) met = screen_has_button(screen, m.button) && set_focus(c, screen, m.button) >= 0;   /* (-1: no setter) */
+            else met = item_key_known(m.key) && set_item_key(c, screen, m.key);
+            hos_input_movie_menu_done(met);
+        }
+    } else if (mine) {
+        mouse_tick(c, screen);
+    }
     if (screen == pause_screen_now()) InterlockedIncrement(&ticks);
 }
 #else
-/* Not Windows: the mouse in the game's menus is the Windows window's (display.c), not here. The game's own Options
+/* HOS_OOT_MENU_NO_MOUSE (the tests' build): no mouse, Quit or Mods entry here. The game's own Options
    screen is named all the same, each frame it runs, so the options' tabs sit in it as on Windows: they are the only way
    to our options since the keys that opened them over the game went (gpu/vk/vk_menu.cpp overlay_allowed), and with this
    left out a Linux build had none at all (2026-11-14). The screen is the one whose update the lifted game is running
@@ -1156,16 +1277,39 @@ void hos_oot_menu_tick(Ctx *c, uint64_t screen) {
 #include <string.h>
 #include "../gpu/vk/vk_api.h"   /* (HOS_OPT_GAME_OPTIONS) */
 static int64_t options_seen_ns;   /* (the screens' updates run on several of the game's threads: read and written whole) */
-void hos_oot_menu_focus(Ctx *c, uint64_t screen, uint64_t pane, uint64_t lr) { (void)c, (void)screen, (void)pane, (void)lr; }
+static int64_t pause_seen_ns;     /* ((Triforce, 11-30) the pause menu's last update, hos_oot_pause_front: the same) */
+void hos_input_clear_toggles(void);   /* ((Triforce) 11-24: host/nn_hid.c, hold-to-toggle's latches) */
+/* (the pause page's focus hook runs here too, without the mouse's menu navigation: a latched button is let go for it) */
+void hos_oot_menu_focus(Ctx *c, uint64_t screen, uint64_t pane, uint64_t lr) {
+    (void)c, (void)screen, (void)pane, (void)lr;
+    hos_input_clear_toggles();
+}
+/* ((Triforce, 11-22) benchmark mode: a screen's focused button as the Windows half's focus_entry finds it (its state set and its
+   box shown, the screen's focus manager there), then bench_menu as there */
+static void bench_focus_entry(int i, uint64_t entry, uint64_t button, void *arg) {
+    (void)i, (void)entry;
+    uint8_t state = 0;
+    Rect r;
+    if (!*(int *)arg && peek(button + 56, &state, 1) && state && button_rect(button, &r)) *(int *)arg = 1;
+}
 void hos_oot_menu_tick(Ctx *c, uint64_t screen) {
-    (void)c;
     uint64_t vt = 0;
     if (screen < 0x100000 || screen >= HOS_GUEST_SPACE - 8) return;
     memcpy(&vt, GP(screen), 8);
+    if (hos_bench_on()) {
+        int focus = 0;
+        if (peek64(peek64(screen + 32) + 96)) each_entry(screen, 400, bench_focus_entry, &focus);
+        if (focus) bench_menu(c, screen, vt);
+    } else if (hos_oot_autoload_wants()) {   /* ((Triforce) the Skip title screen row: found and pressed as benchmark mode's) */
+        int focus = 0;
+        if (peek64(peek64(screen + 32) + 96)) each_entry(screen, 400, bench_focus_entry, &focus);
+        if (focus) autoload_menu(screen, vt);
+    }
     static int64_t pause_ran_ns;   /* ((Triforce, 11-20) the pause menu's last update: where the Options were chosen from) */
     static int options_from_pause;
     const int64_t now = hos_now_ns();
-    if (vt == PAUSE_SCREEN_VTABLE) __atomic_store_n(&pause_ran_ns, now, __ATOMIC_RELAXED);
+    if (vt == PAUSE_SCREEN_VTABLE) __atomic_store_n(&pause_ran_ns, now, __ATOMIC_RELAXED), __atomic_store_n(&pause_seen_ns, now, __ATOMIC_RELAXED);
+    oot_menu_screen_tick(vt);   /* ((Triforce) the screen's class, each frame it runs: oot_title_movie.h) */
     if (vt != OPTIONS_SCREEN_VTABLE) return;
     static int tabs = -1;
     if (tabs < 0) {
@@ -1182,8 +1326,13 @@ int hos_oot_options_front(void) {
     const int64_t t = __atomic_load_n(&options_seen_ns, __ATOMIC_RELAXED);
     return t && hos_now_ns() - t < 200000000LL;
 }
+int hos_oot_pause_front(void) {   /* ((Triforce, 11-30) the Windows half's, nn_hid.c compare_to_play) */
+    const int64_t t = __atomic_load_n(&pause_seen_ns, __ATOMIC_RELAXED);
+    return t && hos_now_ns() - t < 200000000LL;
+}
 /* ((Triforce, 11-18) the Mods entry under the game's lists is the Windows half's (mods_list_tick): here no list's last button
    has the cursor, so nn_hid.c never keeps a Down from the game. Without it every Linux build of v0.5.0 stopped at the link,
    "undefined reference to hos_oot_mods_down" (#bug-tracker, 11-18). tests/test_oot_menu_linux_half.py) */
 int hos_oot_mods_down(void) { return 0; }
+int hos_oot_title_tabs(void) { return 0; }   /* ((Triforce) the title's tabs: the Windows half's too) */
 #endif

@@ -2,6 +2,11 @@
    commit (TOTK commits its whole 4 GB window up front; MKW's 512 GB window is only reserved), and stand-ins for the
    hooks of files not taken into host/ (the renderer and display, the profiler, mods, TOTK's own patches). */
 #include "hos.h"
+#include "heap_commit.h"   /* ((Triforce, 11-21, MEM-09) the heap committed as it is touched: its rules) */
+#include "stall_host.h"   /* ((Triforce, 11-22, OS-51) the host's part of a long frame, counted where it is spent) */
+#include "host_alloc.h"   /* ((Triforce, 11-22, OS-04) the wait at Windows' commit limit: its length, and the host's own allocations) */
+#include "hos_crash_record.h"   /* ((Triforce) the local crash record, written before the report below: host/hos_crash_record.c) */
+#include "hos_paths.h"
 #include <stdio.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +20,101 @@
    The runtime commits what it hands out (image, system region, heap, address regions: hos_commit), because host
    APIs given guest buffers (ReadFile into a game buffer) fail on reserved pages without raising an exception. A
    guest or host access to a page nothing committed is committed on first touch, 64 KB at a time, by the handler. */
+/* ((Triforce, 11-21, the performance audit's MEM-09, after Source A's) A commit refused at Windows' commit limit (1455: RAM
+   and page file full) is tried again for up to 5 s, 100 times 50 ms apart: the renderer gives its textures' commit back
+   when the system's runs low (vk_texture.cpp, RX_VK_TEX_COMMIT_FREE_MB), and a page file set to grow does. Before, the
+   commit failed at once and the game's next write into those pages ended it. With the heap committed as it is touched
+   (heap_commit.h) a refusal can come at any first touch. 1: committed after waiting; 0: not */
+/* ((Triforce, 11-22, the performance audit's OS-04) HOS_COMMIT_WAIT_MS, read once: how long a refusal at the commit limit
+   is waited out, here and in hos_xmalloc below: 5000 ms unless set, 0 for no wait at all (host_alloc.h) */
+int hos_commit_wait_ms(void) {
+    static int ms = -1;
+    if (ms < 0) ms = host_alloc_wait_ms(getenv("HOS_COMMIT_WAIT_MS"));
+    return ms;
+}
+/* ((Triforce, 11-26) A session that reached Windows' commit limit leaves triforce_commit_limit.txt beside the game, once: the
+   next start's notice (hos_main.c memory_notice) says why before play. Three reports of 11-26 (an RX 7900 XTX after the Deku
+   Tree, another on pausing after 3 hours, a third loading a save) ended there with a page file of a fixed 0.6 to 8 GB, the
+   game holding 28 to 38 GB: their message box at the moment, over a full-screen game, was not seen) */
+void hos_commit_limit_mark(void) {
+    static volatile LONG done;
+    if (InterlockedExchange(&done, 1)) return;
+    char path[MAX_PATH];
+    const DWORD len = hos_game_path_a(path, MAX_PATH);
+    char *slash = len ? strrchr(path, '\\') : NULL;
+    if (!slash) return;
+    snprintf(slash + 1, (size_t)(path + MAX_PATH - slash - 1), "triforce_commit_limit.txt");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs("Windows' commit limit (RAM and page file) was reached in the last session: the next start says so\n", f);
+    fclose(f);
+}
+static int commit_wait(void *p, SIZE_T size) {
+    static volatile LONG made, given_up;
+    hos_commit_limit_mark();
+    const int tries = host_alloc_tries(hos_commit_wait_ms());   /* ((Triforce, OS-04) 100 for the 5 s; 0: the refusal stands at once) */
+    for (int i = 0; i < tries; i++) {
+        Sleep(50);
+        if (VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE)) {
+            const LONG n = InterlockedIncrement(&made);
+            if (n <= 8 || (n & 255) == 0)
+                hos_log("mem: commit of %#llx bytes refused at the commit limit, made after %d ms (%ld so far)",
+                        (unsigned long long)size, (i + 1) * 50, (long)n);
+            return 1;
+        }
+        if (GetLastError() != ERROR_COMMITMENT_LIMIT) return 0;
+    }
+    if (tries && InterlockedIncrement(&given_up) <= 8)
+        hos_log("mem: commit of %#llx bytes still refused after %d ms at the commit limit", (unsigned long long)size,
+                tries * HOST_ALLOC_STEP_MS);
+    return 0;
+}
+/* ((Triforce, 11-22, the performance audit's OS-04, after Source A's) The host's own tables at the commit limit: malloc,
+   calloc and realloc that are tried again every 50 ms for up to HOS_COMMIT_WAIT_MS before they answer NULL, on which
+   their callers end the game as before (host_alloc.h has why). The thread keeps its virtual core while it waits: some of
+   the callers hold a lock of the host's, and a thread that queued for its core again under one could wait on a thread
+   that holds a core and waits for that lock. The first 8 rescues and the first 8 refusals are logged, and a refusal
+   that stands brings the out-of-memory notice, once */
+typedef struct { int kind; void *p; size_t count, n; } HostAllocAsk;
+static void *host_alloc_try(void *ctx) {
+    const HostAllocAsk *a = (const HostAllocAsk *)ctx;
+    return a->kind == 0 ? malloc(a->n) : a->kind == 1 ? calloc(a->count, a->n) : realloc(a->p, a->n);
+}
+static void host_alloc_sleep(int ms) { Sleep((DWORD)ms); }
+DWORD WINAPI hos_out_of_memory_box(LPVOID);
+static void *host_alloc(HostAllocAsk *a) {
+    void *p = host_alloc_try(a);
+    if (p || !a->n || (a->kind == 1 && !a->count)) return p;   /* (a size of 0: the C library's own answer) */
+    static volatile LONG made, given_up, said;
+    int waited = 0;
+    p = host_alloc_retry(host_alloc_try, a, host_alloc_tries(hos_commit_wait_ms()), host_alloc_sleep, &waited);
+    const unsigned long long bytes = (unsigned long long)a->n * (a->kind == 1 ? a->count : 1);
+    if (p) {
+        const LONG n = InterlockedIncrement(&made);
+        if (n <= 8 || (n & 255) == 0)
+            hos_log("mem: a host allocation of %llu bytes refused, made after %d ms (%ld so far)", bytes, waited, (long)n);
+        return p;
+    }
+    if (InterlockedIncrement(&given_up) <= 8)
+        hos_log("mem: a host allocation of %llu bytes still refused after %d ms", bytes, waited);
+    if (InterlockedExchange(&said, 1) == 0) {
+        hos_log("mem: Windows is out of memory (RAM and page file): close other programs, or let Windows manage the page file size");
+        CloseHandle(CreateThread(NULL, 0, hos_out_of_memory_box, NULL, 0, NULL));
+    }
+    return NULL;
+}
+void *hos_xmalloc(size_t n) {
+    HostAllocAsk a = {0, NULL, 1, n};
+    return host_alloc(&a);
+}
+void *hos_xcalloc(size_t count, size_t size) {
+    HostAllocAsk a = {1, NULL, count, size};
+    return host_alloc(&a);
+}
+void *hos_xrealloc(void *p, size_t n) {
+    HostAllocAsk a = {2, p, 1, n};
+    return host_alloc(&a);
+}
 void *hos_mem_commit_begin(uint64_t addr, uint64_t size);   /* ((Triforce) hos_mem.c: the census's notes around the commit) */
 void hos_mem_commit_end(void *had, uint64_t addr, uint64_t size, int committed);
 int hos_commit(uint64_t addr, uint64_t size) {
@@ -40,8 +140,10 @@ int hos_commit(uint64_t addr, uint64_t size) {
     void *const census_had = hos_mem_commit_begin(lo, hi - lo);
     /* (Triforce: a commit of committed pages resets their protection, the lazy write-back's too: rx_backend.c) */
     const int io = hos_guest_io_begin(GP(lo), hi - lo);
-    const int committed = VirtualAlloc(GP(lo), (SIZE_T)(hi - lo), MEM_COMMIT, PAGE_READWRITE) != NULL;
-    const DWORD commit_err = committed ? 0 : GetLastError();
+    int committed = VirtualAlloc(GP(lo), (SIZE_T)(hi - lo), MEM_COMMIT, PAGE_READWRITE) != NULL;
+    DWORD commit_err = committed ? 0 : GetLastError();
+    /* ((Triforce, 11-21, MEM-09) refused at the commit limit: tried again for up to 5 s, commit_wait above) */
+    if (!committed && commit_err == ERROR_COMMITMENT_LIMIT && commit_wait(GP(lo), (SIZE_T)(hi - lo))) committed = 1, commit_err = 0;
     hos_guest_io_end(io);
     hos_mem_commit_end(census_had, lo, hi - lo, committed);
     if (!committed) {
@@ -61,6 +163,20 @@ int hos_commit(uint64_t addr, uint64_t size) {
     return 1;
 }
 
+/* ((Triforce, 11-21, MEM-09) Guest memory about to go to the kernel (a file read into it, a write from it): with the heap
+   committed as it is touched (hos_heap_on_touch, hos_mem.c), each page of [addr, addr + size) is read once first, so that
+   one still only reserved is committed by the handler below, as the CPU's own first touch of it would. The kernel does
+   not fault a page in: ReadFile into heap pages nothing touched yet failed with no exception. A byte read a 4 KB page,
+   nothing written: 30 microseconds for a 100 MB buffer in use. Not VirtualQuery for which pages are reserved: it walks
+   every page of the committed region it is asked in, GBs of them, and the title ran 105 to 141 fps for 240 with it in
+   each read. With the heap committed whole (HOS_HEAP_COMMIT=1, large pages, Linux) nothing is done, as before */
+int hos_heap_on_touch;
+void hos_guest_touch(uint64_t addr, uint64_t size) {
+    if (!hos_heap_on_touch || !size || !hos_guest_range(addr, size)) return;
+    const uint64_t end = addr + size;
+    for (uint64_t a = addr; a < end; a = (a | 0xFFF) + 1) (void)*(volatile const uint8_t *)GP(a);
+}
+
 DWORD WINAPI hos_out_of_memory_box(LPVOID unused) {
     (void)unused;
     MessageBoxA(NULL,
@@ -72,6 +188,89 @@ DWORD WINAPI hos_out_of_memory_box(LPVOID unused) {
     return 0;
 }
 
+/* ---- ((Triforce, 12-01) The page file checked at the start (pagefile_rule.h has why and the rule) ---------------------------
+   A line in the log every start; and when the commit limit can never reach what the game needs, a warning that says what to
+   change, once for the page file's settings as they are (triforce_pagefile_warned.txt beside the game: shown again only when
+   they change). On a thread of its own: the start waits for nothing. HOS_PAGEFILE_CHECK=0: neither; =2: the warning whatever the
+   rule says (to see it) */
+#if defined(_WIN32)
+#include "pagefile_rule.h"
+static char pagefile_box_text[1400];
+static DWORD WINAPI pagefile_box(LPVOID unused) {
+    (void)unused;
+    MessageBoxA(NULL, pagefile_box_text, "Triforce: your page file is too small", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    return 0;
+}
+static DWORD WINAPI pagefile_check_main(LPVOID unused) {
+    (void)unused;
+    const char *e = getenv("HOS_PAGEFILE_CHECK");
+    const int mode = e ? atoi(e) : 1;
+    if (mode == 0) return 0;
+    char multi[2048];
+    DWORD size = sizeof multi - 2;
+    memset(multi, 0, sizeof multi);
+    const LONG r = RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
+                                "PagingFiles", RRF_RT_REG_MULTI_SZ, NULL, multi, &size);
+    const PfSettings s = pf_parse(r == ERROR_SUCCESS ? multi : "", r == ERROR_SUCCESS ? (size_t)size : 0);
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    const double gb = 1024.0 * 1024.0 * 1024.0;
+    const double ram = (double)ms.ullTotalPhys / gb, limit = (double)ms.ullTotalPageFile / gb,
+                 in_use = (double)(ms.ullTotalPageFile - ms.ullAvailPageFile) / gb;
+    double disk = 0;
+    if (s.kind == PF_KIND_MANAGED && s.drive) {
+        char root[4] = {s.drive, ':', '\\', 0};
+        ULARGE_INTEGER avail;
+        if (GetDiskFreeSpaceExA(root, &avail, NULL, NULL)) disk = (double)avail.QuadPart / gb;
+    }
+    const PfVerdict v = pf_decide(&s, ram, limit, in_use, disk);
+    static const char *kinds[] = {"none", "managed by Windows", "a fixed size"};
+    hos_log("mem: page file: %s%s%c%s (%s %.1f GB); RAM %.1f GB, commit limit %.1f GB now, %.1f GB in use before the game; the "
+            "limit can reach %.1f GB, the game needs %.1f GB: %s (HOS_PAGEFILE_CHECK)", kinds[s.kind], s.drive ? " on " : "",
+            s.drive ? s.drive : ' ', s.drive ? ":" : "", s.kind == PF_KIND_MANAGED ? "its drive has free" : "at most",
+            s.kind == PF_KIND_FIXED ? s.fixed_max_gb : s.kind == PF_KIND_MANAGED ? disk : 0.0,
+            ram, limit, in_use, v.reach_gb, v.need_gb,
+            v.verdict == PF_OK ? "enough" : v.verdict == PF_SHORT_NONE ? "SHORT, no page file" : v.verdict == PF_SHORT_FIXED ?
+            "SHORT, the fixed page file is too small" : "SHORT, the page file's drive is nearly full");
+    if (v.verdict == PF_OK && mode != 2) return 0;
+    /* (once for these settings: the kind, the drive, the fixed size and the RAM) */
+    char sig[96], path[MAX_PATH + 40], had[96] = "";
+    snprintf(sig, sizeof sig, "%d %c %.0f %.0f %d", s.kind, s.drive ? s.drive : '-', s.fixed_max_gb, ram, v.verdict);
+    const DWORD n = hos_game_path_a(path, MAX_PATH);
+    if (n && n < MAX_PATH) {
+        char *slash = strrchr(path, '\\');
+        if (slash) strcpy(slash + 1, "triforce_pagefile_warned.txt");
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            const size_t k = fread(had, 1, sizeof had - 1, f);
+            had[k] = 0;
+            fclose(f);
+        }
+        if (!strcmp(had, sig) && mode != 2) {
+            hos_log("mem: page file: warned before for these settings (delete triforce_pagefile_warned.txt to see it again)");
+            return 0;
+        }
+        if ((f = fopen(path, "wb"))) fputs(sig, f), fclose(f);
+    }
+    const char *what = v.verdict == PF_SHORT_NONE ? "Windows has no page file"
+                     : v.verdict == PF_SHORT_FIXED ? "Windows' page file is set to a fixed size that is too small"
+                     : "the drive that holds Windows' page file is nearly full, so the page file cannot grow";
+    snprintf(pagefile_box_text, sizeof pagefile_box_text,
+             "Triforce can use up to about %.0f GB of memory (RAM plus the page file) at its peak, and %s: this PC can reach "
+             "%.0f GB, it needs about %.0f GB. When it runs out, the game closes.\n\n"
+             "To fix it: open Windows' Settings > System > About > Advanced system settings > Performance: Settings > "
+             "Advanced > Virtual memory: Change, tick \"Automatically manage paging file size for all drives\", then restart "
+             "the PC.%s\n\n"
+             "This warning is shown once for these settings.",
+             24.0, what, v.reach_gb, v.need_gb,
+             v.verdict == PF_SHORT_DISK ? " Also free up space on that drive (at least 20 GB)." : "");
+    CloseHandle(CreateThread(NULL, 0, pagefile_box, NULL, 0, NULL));
+    return 0;
+}
+void hos_pagefile_check(void) { CloseHandle(CreateThread(NULL, 0, pagefile_check_main, NULL, 0, NULL)); }
+#endif
+
 static LONG CALLBACK commit_on_touch(EXCEPTION_POINTERS *info) {
     EXCEPTION_RECORD *rec = info->ExceptionRecord;
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
@@ -79,15 +278,99 @@ static LONG CALLBACK commit_on_touch(EXCEPTION_POINTERS *info) {
     if (p < A64_MEM || p >= A64_MEM + HOS_GUEST_SPACE) return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t guest = (uint64_t)(p - A64_MEM);
     if (guest < 0x100000) return EXCEPTION_CONTINUE_SEARCH;   /* (a null pointer: the game's own fault) */
+    /* ((Triforce, 12-01) a block of zeros being given back (hos_mem.c zero_release) is read-only for a moment: the write waits
+       for it, then is tried again */
+    {
+        int hos_zero_wait(uint64_t guest);
+        if (hos_zero_wait(guest)) return EXCEPTION_CONTINUE_EXECUTION;
+    }
     MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_RESERVE) return EXCEPTION_CONTINUE_SEARCH;
-    static volatile LONG touched;
-    if (InterlockedIncrement(&touched) <= 16)
+    if (!VirtualQuery(p, &mbi, sizeof mbi)) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef _WIN32
+    /* ((Triforce, 11-21, MEM-09) another thread committed this 64 KB between the fault and the look: the access is tried
+       again. With the heap committed as it is touched, two threads touching one new chunk at once is common, and the second
+       went on to the crash report. Read-write only: the lazy write-back's pages and the watches' are their own handlers'.
+       Windows only: Linux's VirtualQuery stand-in calls every guest page committed and read-write, and every fault in the
+       window would be tried again for ever) */
+    if (heap_touch_again(mbi.State == MEM_COMMIT, mbi.Protect == PAGE_READWRITE, rec->ExceptionInformation[0]))
+        return EXCEPTION_CONTINUE_EXECUTION;
+#endif
+    if (mbi.State != MEM_RESERVE) return EXCEPTION_CONTINUE_SEARCH;
+    /* ((Triforce, 11-21, MEM-09) the heap's own first touches are how it is committed now (hos_mem.c SetMemoryHeapSize):
+       counted apart, and not among the 16 lines for pages nothing handed out) */
+    const int heap = guest >= HOS_HEAP_BASE && guest - HOS_HEAP_BASE < hos_heap_size;
+    static volatile LONG touched, heap_touched;
+    if (!heap && InterlockedIncrement(&touched) <= 16)
         hos_log("mem: %#llx committed on first touch (nothing handed it out)", (unsigned long long)guest);
-    if (!VirtualAlloc(GP(guest & ~0xFFFFULL), 0x10000, MEM_COMMIT, PAGE_READWRITE)) return EXCEPTION_CONTINUE_SEARCH;
-    hos_mem_note(HOS_MEM_TOUCHED, guest & ~0xFFFFULL, 0x10000);   /* ((Triforce) the census: atomics only, no lock) */
+    /* (only the reserved pages of its 64 KB: a commit over committed ones resets their protection, heap_commit.h) */
+    const uint64_t run = (uint64_t)((const uint8_t *)mbi.BaseAddress - A64_MEM);
+    uint64_t lo, hi;
+    heap_touch_range(guest, run, run + mbi.RegionSize, &lo, &hi);
+    if (!VirtualAlloc(GP(lo), (SIZE_T)(hi - lo), MEM_COMMIT, PAGE_READWRITE) &&
+        !(GetLastError() == ERROR_COMMITMENT_LIMIT && commit_wait(GP(lo), (SIZE_T)(hi - lo))))   /* (at the limit: waited for) */
+        return EXCEPTION_CONTINUE_SEARCH;
+    hos_mem_note(HOS_MEM_TOUCHED, lo, hi - lo);   /* ((Triforce) the census: atomics only, no lock) */
+    if (heap) {
+        const LONG n = InterlockedIncrement(&heap_touched);
+        if (heap_touch_said(n))
+            hos_log("mem: the heap is committed as it is touched: %ld first touches so far, 64 KB each at most (%ld MB of its "
+                    "%llu; HOS_HEAP_COMMIT=1: all of it at the start, as before)", (long)n, (long)(n >> 4),
+                    (unsigned long long)(hos_heap_size >> 20));
+    }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
+
+#ifdef _WIN32
+/* A thread's stack is only reserved (the guest's 64 MB, hos_thread.c): Windows commits each page below it as the stack grows,
+   through the guard page. At the commit limit it can't commit the next guard page and raises a stack overflow with the stack
+   nearly unused. That one waits for commit as a guest page does (commit_wait above: up to HOS_COMMIT_WAIT_MS), and the thread
+   goes on. A stack that really ran out (under 128 KB of its reservation left) goes on to the crash report, and so does one
+   whose commit never came back, after the out-of-memory notice.
+   The handler runs on what is left of the stack Windows did commit (under a page where the thread asked for no guarantee,
+   hos_stack_guarantee's 32 KB on the game's threads and fibers, less the exception's own frames), with only reserved pages
+   below it: until the 64 KB below the stack is committed, nothing here may take more stack than a system call (hos_log takes
+   over 4 KB, and running off the page there would end the process with no line and no report). So the wait is its own loop,
+   as commit_wait's but saying nothing, and the 64 KB is committed as guard pages, which Windows then hands to the stack one
+   at a time as it grows, as its own. Commit that never came back: stack_spare, 1 MB committed at the start, is given back for
+   that 64 KB, so the line, the notice and the crash report have a stack to run on */
+enum { STACK_ROOM = 0x10000, STACK_SPARE = 1 << 20 };
+static void *volatile stack_spare;
+static int stack_wait_ms;   /* (HOS_COMMIT_WAIT_MS, read by hos_commit_init: the handler itself reads no switch) */
+static LONG CALLBACK stack_on_touch(EXCEPTION_POINTERS *info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    char *const limit = (char *)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(limit - 1, &mbi, sizeof mbi) || mbi.State != MEM_RESERVE) return EXCEPTION_CONTINUE_SEARCH;
+    const size_t left = (size_t)(limit - (char *)mbi.AllocationBase);
+    if (left < 2 * STACK_ROOM) return EXCEPTION_CONTINUE_SEARCH;   /* (it really ran out) */
+    char *const room = limit - STACK_ROOM;
+    int ms = 0;
+    while (!VirtualAlloc(room, STACK_ROOM, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD)) {
+        if (GetLastError() != ERROR_COMMITMENT_LIMIT) return EXCEPTION_CONTINUE_SEARCH;   /* (not the limit: as before) */
+        if (ms >= stack_wait_ms) {   /* (as commit_wait: 100 x 50 ms unless HOS_COMMIT_WAIT_MS says otherwise) */
+            void *spare = InterlockedExchangePointer((void *volatile *)&stack_spare, NULL);
+            if (!spare || !VirtualFree(spare, 0, MEM_RELEASE) ||
+                !VirtualAlloc(room, STACK_ROOM, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD))
+                return EXCEPTION_CONTINUE_SEARCH;   /* (no stack to say it on: the crash report, as before) */
+            hos_log("mem: a thread's stack still could not grow after %d ms at the commit limit, with %llu KB of it unused", ms,
+                    (unsigned long long)(left >> 10));
+            static volatile LONG said;
+            if (InterlockedExchange(&said, 1) == 0) {
+                hos_log("mem: Windows is out of memory (RAM and page file): close other programs, or let Windows manage the page file size");
+                CloseHandle(CreateThread(NULL, 0, hos_out_of_memory_box, NULL, 0, NULL));
+            }
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        Sleep(HOST_ALLOC_STEP_MS);
+        ms += HOST_ALLOC_STEP_MS;
+    }
+    static volatile LONG grown;
+    const LONG n = InterlockedIncrement(&grown);
+    if (n <= 8 || (n & 255) == 0)
+        hos_log("mem: a thread's stack grew at the commit limit after waiting %d ms for commit (%ld so far)", ms, (long)n);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
 
 /* A crash nothing handles: what, where (mkw.exe+offset: nx2/dllmap.py reads mkw.map the same way), and the guest
    state of the thread, as of its last call out of lifted code, with its frame chain from x29. */
@@ -95,6 +378,137 @@ static uint64_t peek_guest(uint64_t a) {
     MEMORY_BASIC_INFORMATION mbi;
     if (a >= HOS_GUEST_SPACE - 8 || !VirtualQuery(GP(a), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
     return G64(a);
+}
+
+#ifdef _WIN32
+/* (Triforce) The x64 stack walks below (the crash report's, HOS_SAMPLE's and HOS_SAMPLE_ALL's) go one frame at a time
+   through unwind_step, which reads only the walked thread's own stack. RtlVirtualUnwind reads the frame's saved registers
+   and its return address at the stack pointer, or through the frame register when the function has one; a thread stopped
+   where its unwind data does not describe the frame (being made or ending, switching stacks, mid-prologue) gave it a
+   stack pointer that was not a stack, and its read faulted in the sampler's thread, which took the game down (0xc0000005
+   in ntdll.dll, from sample_all_thread). The host is C without SEH, so the walk is made unable to fault rather than
+   guarded: a step whose stack pointer, or frame register, is outside [lo, hi), the thread's committed stack, ends the walk
+   there, and the sample is only cut short. (The crash report's other threads have their own walk with the same bound:
+   host/crash_threads.c) */
+typedef struct { uint64_t lo, hi; } StackRange;
+/* a thread's committed stack (its TEB's StackLimit to StackBase), read while it is suspended; {0, 0} when it can't be */
+static StackRange thread_stack(HANDLE th) {
+    typedef LONG(NTAPI * QueryThread)(HANDLE, int, PVOID, ULONG, PULONG);
+    static QueryThread query;
+    static int looked;
+    if (!looked) {
+        query = (QueryThread)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+        looked = 1;
+    }
+    struct {   /* (THREAD_BASIC_INFORMATION, ThreadBasicInformation = 0: not in the SDK's headers) */
+        LONG exit_status;
+        NT_TIB *teb;
+        void *process, *thread;
+        ULONG_PTR affinity;
+        LONG priority, base_priority;
+    } tbi = {0};
+    StackRange r = {0, 0};
+    if (query && query(th, 0, &tbi, sizeof tbi, NULL) >= 0 && tbi.teb) {
+        r.lo = (uint64_t)tbi.teb->StackLimit;
+        r.hi = (uint64_t)tbi.teb->StackBase;
+    }
+    return r;
+}
+static StackRange own_stack(void) {
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+    StackRange r = {(uint64_t)tib->StackLimit, (uint64_t)tib->StackBase};
+    return r;
+}
+static int on_stack(StackRange s, uint64_t p) { return p >= s.lo && p + 8 <= s.hi; }
+/* one frame up: 1 when ctx is now its caller's frame, 0 when the walk ends (no unwind data, or a step that would read
+   outside the stack s). An empty s ({0, 0}: its limits could not be read) ends every walk at its first frame */
+static int unwind_step(CONTEXT *ctx, StackRange s) {
+    if (!on_stack(s, ctx->Rsp)) return 0;
+    DWORD64 image = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx->Rip, &image, NULL);
+    if (!f) return 0;
+    /* (UNWIND_INFO: the low nibble of its fourth byte is the frame register, 0 for none; registers 0 to 15 are Rax to R15,
+       in CONTEXT's order. An entry whose UnwindData has its low bit set points at the RUNTIME_FUNCTION that has it) */
+    const RUNTIME_FUNCTION *rf = f;
+    if (rf->UnwindData & 1) rf = (const RUNTIME_FUNCTION *)(image + (rf->UnwindData & ~1u));
+    const BYTE *info = (const BYTE *)(image + rf->UnwindData);
+    const unsigned frame_reg = info[3] & 15;
+    if (frame_reg && !on_stack(s, (&ctx->Rax)[frame_reg])) return 0;
+    void *handler_data;
+    DWORD64 frame;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx->Rip, f, ctx, &handler_data, &frame, NULL);
+    return on_stack(s, ctx->Rsp) || !ctx->Rip;
+}
+#endif
+
+/* ((Triforce) the local crash record, host/hos_crash_record.c) The independent record is complete before the CRASH lines
+   below, which stay as they are and still run after it. Fixed labels, module+offset and registers only */
+static void record_exception(EXCEPTION_POINTERS *info) {
+    Ctx *c = hos_ctx();
+    HosThread *thread = hos_self();
+    const EXCEPTION_RECORD *rec = info->ExceptionRecord;
+    HosCrashContext context = {0};
+    context.reason = "unhandled exception";
+    context.thread = thread ? hos_thread_name(thread) : "host";
+    context.code = rec->ExceptionCode;
+    context.pc = (uintptr_t)info->ContextRecord->Rip;
+    context.sp = (uintptr_t)info->ContextRecord->Rsp;
+    context.fp = (uintptr_t)info->ContextRecord->Rbp;
+    context.fault_address = rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0;
+    context.guest_base = (uintptr_t)A64_MEM;
+    context.guest_size = HOS_GUEST_SPACE;
+    context.guest_registers = c ? c->x : NULL;
+#ifdef _WIN32
+    context.native_context = info->ContextRecord;
+    context.exception_filter = 1;
+#else
+    /* (host/posix/win32_posix.c on_signal keeps the signal and its code in the record's unused tail) */
+    context.signal_number = (int)rec->ExceptionInformation[13];
+    context.signal_code = (int)(intptr_t)rec->ExceptionInformation[14];
+    if (context.signal_number) context.reason = "fatal signal";
+#endif
+    if (hos_crash_record_write(&context)) {
+#ifdef _WIN32
+        hos_crash_record_dump(info);   /* (HOS_CRASH_MINIDUMP=1 only: off by default) */
+#endif
+    }
+}
+
+/* A fatal end that is not an exception (hos_fatal, the renderer's FATAL and device lost lines: host/hos_thread.c) */
+void hos_crash_record_fatal(const uint64_t *guest_registers, const char *reason) {
+    HosThread *thread = hos_self();
+    HosCrashContext context = {0};
+    context.reason = reason;
+    context.thread = thread ? hos_thread_name(thread) : "host";
+    context.guest_base = (uintptr_t)A64_MEM;
+    context.guest_size = HOS_GUEST_SPACE;
+    context.guest_registers = guest_registers;
+#ifdef _WIN32
+    CONTEXT native;
+    RtlCaptureContext(&native);
+    context.native_context = &native;
+    context.pc = (uintptr_t)native.Rip;
+    context.sp = (uintptr_t)native.Rsp;
+    context.fp = (uintptr_t)native.Rbp;
+#else
+    context.pc = (uintptr_t)hos_crash_record_fatal;
+    context.sp = (uintptr_t)&context;
+    context.fp = (uintptr_t)__builtin_frame_address(0);
+#endif
+    hos_crash_record_write(&context);
+}
+
+/* (host/hos_main.c) Before the log's rotation, so a start's recovery reads the run before's log, not this run's new one.
+   log_path: the game's own log, NULL when it keeps the stderr it was given */
+void hos_crash_record_prepare(const char *log_path) {
+    char path[4096];
+    DWORD n = hos_game_path_a(path, sizeof path);
+    if (!n || n >= sizeof path) return;
+    while (n && path[n - 1] != '/' && path[n - 1] != '\\') --n;
+    if (!n) return;
+    path[n] = 0;
+    const char *hos_version(void);
+    hos_crash_record_start(path, hos_version(), log_path);
 }
 
 static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
@@ -107,6 +521,7 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
        report, written at the report's end (host/crash_threads.h) */
     void hos_crash_threads_begin(void), hos_crash_threads_end(void);
     hos_crash_threads_begin();
+    record_exception(info);   /* ((Triforce) the local crash record, before the report's lines: host/hos_crash_record.c */
     EXCEPTION_RECORD *rec = info->ExceptionRecord;
     const uint64_t rip = info->ContextRecord->Rip;
     HMODULE mod = NULL;
@@ -123,6 +538,7 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
 #ifdef _WIN32
     {   /* the host stack from the faulting frame (x64 unwind data), as module+offset (nx2/samap.py maps mkw.exe's) */
         CONTEXT ctx = *info->ContextRecord;
+        const StackRange stack = own_stack();
         char hb[1024];
         int n = snprintf(hb, sizeof hb, "CRASH: host backtrace:");
         for (int i = 0; i < 20 && ctx.Rip && n < (int)sizeof hb - 48; i++) {
@@ -133,12 +549,7 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
                 GetModuleFileNameA(m, mn, MAX_PATH);
             const char *mb = strrchr(mn, '\\');
             n += snprintf(hb + n, sizeof hb - n, " %s+%#llx", mb ? mb + 1 : mn, (unsigned long long)(ctx.Rip - (uint64_t)m));
-            DWORD64 image = 0;
-            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
-            if (!f) break;
-            void *handler_data;
-            DWORD64 frame;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &handler_data, &frame, NULL);
+            if (!unwind_step(&ctx, stack)) break;   /* (a fault in here would be a second crash inside the report) */
         }
         hos_log("%s", hb);
     }
@@ -247,6 +658,12 @@ static LONG CALLBACK report_fatal(EXCEPTION_POINTERS *info) {
 
 void hos_commit_init(void) {
     AddVectoredExceptionHandler(1, commit_on_touch);
+#ifdef _WIN32
+    /* (a stack page refused at the commit limit: stack_on_touch above) */
+    stack_wait_ms = hos_commit_wait_ms();
+    stack_spare = VirtualAlloc(NULL, STACK_SPARE, MEM_COMMIT, PAGE_READWRITE);
+    AddVectoredExceptionHandler(1, stack_on_touch);
+#endif
     AddVectoredExceptionHandler(0, report_fatal);
     SetUnhandledExceptionFilter(report_crash);
     const char *after = getenv("HOS_STATS_AFTER");
@@ -360,6 +777,7 @@ static DWORD WINAPI sample_thread(void *p) {
         CONTEXT ctx = {0};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         const BOOL got = GetThreadContext(th, &ctx);
+        const StackRange stack = got ? thread_stack(th) : (StackRange){0, 0};   /* ((Triforce) the walk stays on it) */
         uint64_t keys[2] = {0, 0};
         char stack_line[1024];
         int stack_len = 0;
@@ -386,12 +804,7 @@ static DWORD WINAPI sample_thread(void *p) {
                 if (depth == 0) keys[0] = key;
                 if (m == exe && !keys[1]) keys[1] = key;
                 if (m == exe && !stacks) break;
-                DWORD64 image = 0;
-                PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
-                if (!f) break;
-                void *hd;
-                DWORD64 frame;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &hd, &frame, NULL);
+                if (!unwind_step(&ctx, stack)) break;
             }
         }
         ResumeThread(th);
@@ -627,15 +1040,18 @@ static DWORD WINAPI sample_all_thread(void *p) {
             }
             CloseHandle(snap);
             t0 = hos_now_ns();
+            fprintf(out, "# t0_ns %lld\n", (long long)t0);   /* ((Triforce) the clock of HOS_CHAIN's records: scripts/chain.py) */
             hos_log("prof: all-thread sampling of %d threads into %s", nt, path);
         }
         Sleep(2);
         const long ms = (long)((hos_now_ns() - t0) / 1000000);
         for (int i = 0; i < nt; i++) {
             if (SuspendThread(th[i]) == (DWORD)-1) continue;
+            const int64_t at = hos_now_ns();   /* ((Triforce, 11-26) the sample's own time: scripts/chain.py puts it on HOS_CHAIN's clock */
             CONTEXT ctx = {0};
             ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             const BOOL got = GetThreadContext(th[i], &ctx);
+            const StackRange stack = got ? thread_stack(th[i]) : (StackRange){0, 0};   /* ((Triforce) the walk stays on it) */
             char line[1024];
             int len = snprintf(line, sizeof line, "%ld %s|", ms, tn[i]);
             for (int depth = 0; got && depth < 16 && ctx.Rip && len < (int)sizeof line - 96; depth++) {
@@ -654,15 +1070,10 @@ static DWORD WINAPI sample_all_thread(void *p) {
                 }
                 len += snprintf(line + len, sizeof line - len, "%s%s+%llx", depth ? ";" : "", mi < 0 ? "?" : modname[mi],
                                 (unsigned long long)(ctx.Rip - (uint64_t)m));
-                DWORD64 image = 0;
-                PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
-                if (!f) break;
-                void *hd;
-                DWORD64 frame;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &hd, &frame, NULL);
+                if (!unwind_step(&ctx, stack)) break;
             }
             ResumeThread(th[i]);
-            fprintf(out, "%s\n", line);
+            fprintf(out, "# at %lld\n%s\n", (long long)at, line);
         }
     }
     return 0;
@@ -785,21 +1196,79 @@ void hos_host_thread_register_self(const char *name) {   /* (hos_prof.c: names f
     wchar_t w[64];
     if (MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)) SetThreadDescription(GetCurrentThread(), w);
 }
-void hos_process_memory(uint64_t *private_bytes, uint64_t *working_set) {
-    typedef struct {
-        DWORD cb, PageFaultCount;
-        SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
-            QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
-    } Counters;
-    typedef BOOL(WINAPI * Fn)(HANDLE, Counters *, DWORD);
+typedef struct {
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+        QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
+} ProcessCounters;
+/* (the process's memory counters as Windows keeps them; all zero when they cannot be read) */
+static void process_counters(ProcessCounters *m) {
+    typedef BOOL(WINAPI * Fn)(HANDLE, ProcessCounters *, DWORD);
     static Fn fn;
     if (!fn) fn = (Fn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
-    Counters m;
-    memset(&m, 0, sizeof m);
-    m.cb = sizeof m;
-    if (!fn || !fn(GetCurrentProcess(), &m, sizeof m)) memset(&m, 0, sizeof m);
+    memset(m, 0, sizeof *m);
+    m->cb = sizeof *m;
+    if (!fn || !fn(GetCurrentProcess(), m, sizeof *m)) memset(m, 0, sizeof *m);
+}
+void hos_process_memory(uint64_t *private_bytes, uint64_t *working_set) {
+    ProcessCounters m;
+    process_counters(&m);
     *private_bytes = m.PrivateUsage;
     *working_set = m.WorkingSetSize;
+}
+
+/* ---- (Triforce, 11-22, the performance audit's OS-51, after Source B's) the host's part of a long frame --------------------
+   host/stall_host.h has what is counted and the line. The counters are here, and the look the present makes
+   (nvn_native.c nvnQueuePresentTexture, on the presenting thread): every present takes what was counted since the last
+   one, with the process's page faults and CPU time (one K32GetProcessMemoryInfo and one GetProcessTimes), and a present
+   that comes the stall line's threshold or more after the last one logs it. HOS_STALL_HOST=0, or RX_VK_STALL_LOG=0: none
+   of it, and neither system call */
+StallHostCause hos_stall_host[STALL_HOST_CAUSES];
+int64_t hos_stall_host_us = -1;
+/* (the process's page faults so far, soft and hard together, and its CPU time in the kernel and in its own code, in ns;
+   zero where they cannot be read) */
+static void process_work(uint64_t *page_faults, int64_t *kernel_ns, int64_t *user_ns) {
+    ProcessCounters m;
+    process_counters(&m);
+    *page_faults = m.PageFaultCount;
+    *kernel_ns = *user_ns = 0;
+#if defined(_WIN32)
+    FILETIME made, ended, kernel, user;
+    if (GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user)) {
+        *kernel_ns = (int64_t)(((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) * 100;
+        *user_ns = (int64_t)(((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime) * 100;
+    }
+#endif
+}
+void hos_stall_host_presented(void) {
+    void hos_vcore_waits_take(int64_t *ns, int64_t *count, int64_t *longest);
+    extern volatile LONG64 hos_present_count;   /* display.c */
+    static int64_t last_ns, last_kernel, last_user;
+    static uint64_t last_faults;
+    static StallHostBound bound = STALL_HOST_BOUND;
+    const int64_t threshold_us = stall_host_us();
+    if (!threshold_us) return;
+    const int64_t now = hos_now_ns();
+    StallHostFrame f;
+    uint64_t faults;
+    int64_t kernel, user;
+    process_work(&faults, &kernel, &user);
+    for (int i = 0; i < STALL_HOST_CAUSES; i++) f.cause[i] = stall_host_take(&hos_stall_host[i]);
+    {   /* (the waits for a virtual core are counted where they end, with the virtual cores' lock held: hos_thread.c) */
+        StallHostCause *w = &f.cause[STALL_HOST_CORE_WAIT];
+        hos_vcore_waits_take(&w->ns, &w->count, &w->longest);
+        w->bytes = 0;
+    }
+    if (last_ns && now - last_ns >= threshold_us * 1000 && stall_host_bound_take(&bound, now)) {
+        char line[1024];
+        f.frame = (int64_t)hos_present_count, f.gap_ns = now - last_ns;
+        f.page_faults = (uint32_t)(faults - last_faults);   /* (Windows' count is 32 bits and wraps) */
+        f.kernel_ns = kernel - last_kernel, f.user_ns = user - last_user;
+        f.held = bound.held, bound.held = 0;
+        stall_host_line(&f, line, sizeof line);
+        hos_log("%s", line);
+    }
+    last_ns = now, last_faults = faults, last_kernel = kernel, last_user = user;
 }
 
 /* ---- (Triforce) the guest memory census's thread (host/guest_census.h has why) ---------------------------------------------
@@ -882,11 +1351,66 @@ static void census_figures(GcCensus *c) {
 #endif
 }
 
+/* ((Triforce, 11-26, diagnostics) HOS_HEAP_WALK=<seconds>: once, that long after the start, every heap of the process walked
+   (HeapLock, HeapWalk): its busy bytes and blocks by size, its committed regions, its biggest blocks. Which owner holds the
+   "heaps and other private memory" of the memory line (7 GB at the owner's spot). Never by default */
+#ifdef _WIN32
+#include <malloc.h>
+static void heap_walk_report(void) {
+    HANDLE heaps[256];
+    const DWORD n = GetProcessHeaps(256, heaps);
+    const HANDLE proc = GetProcessHeap();
+    const HANDLE crt = (HANDLE)_get_heap_handle();
+    hos_log("mem: heap walk: %lu heaps (the process heap %p, the C runtime's %p)", (unsigned long)n, (void *)proc, (void *)crt);
+    for (DWORD i = 0; i < n && i < 256; i++) {
+        uint64_t busy = 0, committed = 0, uncommitted = 0, blocks = 0, by[6] = {0}, by_bytes[6] = {0}, top[6] = {0};
+        PROCESS_HEAP_ENTRY e;
+        memset(&e, 0, sizeof e);
+        if (!HeapLock(heaps[i])) continue;
+        const int64_t t0 = hos_now_ns();
+        while (HeapWalk(heaps[i], &e)) {
+            if (e.wFlags & PROCESS_HEAP_REGION) {
+                committed += e.Region.dwCommittedSize, uncommitted += e.Region.dwUnCommittedSize;
+            } else if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                const uint64_t sz = e.cbData;
+                busy += sz, blocks++;
+                const int k = sz < 256 ? 0 : sz < 4096 ? 1 : sz < 65536 ? 2 : sz < (1u << 20) ? 3 : sz < (16u << 20) ? 4 : 5;
+                by[k]++, by_bytes[k] += sz;
+                for (int t = 0; t < 6; t++)
+                    if (sz > top[t]) {
+                        for (int u = 5; u > t; u--) top[u] = top[u - 1];
+                        top[t] = sz;
+                        break;
+                    }
+            }
+        }
+        HeapUnlock(heaps[i]);
+        if (busy < (16ull << 20)) continue;   /* (the small ones: not the question) */
+        hos_log("mem: heap %p%s: %.0f MB busy in %llu blocks (regions committed %.0f MB, uncommitted %.0f MB; walked in %.0f ms); "
+                "by size: <256 B %llu (%.0f MB), <4 KB %llu (%.0f MB), <64 KB %llu (%.0f MB), <1 MB %llu (%.0f MB), <16 MB %llu (%.0f MB), "
+                "16 MB+ %llu (%.0f MB); biggest %.1f, %.1f, %.1f, %.1f, %.1f, %.1f MB",
+                (void *)heaps[i], heaps[i] == proc ? " (the process heap)" : heaps[i] == crt ? " (the C runtime's)" : "",
+                busy / 1048576.0, (unsigned long long)blocks, committed / 1048576.0, uncommitted / 1048576.0, (hos_now_ns() - t0) / 1e6,
+                (unsigned long long)by[0], by_bytes[0] / 1048576.0, (unsigned long long)by[1], by_bytes[1] / 1048576.0,
+                (unsigned long long)by[2], by_bytes[2] / 1048576.0, (unsigned long long)by[3], by_bytes[3] / 1048576.0,
+                (unsigned long long)by[4], by_bytes[4] / 1048576.0, (unsigned long long)by[5], by_bytes[5] / 1048576.0,
+                top[0] / 1048576.0, top[1] / 1048576.0, top[2] / 1048576.0, top[3] / 1048576.0, top[4] / 1048576.0, top[5] / 1048576.0);
+    }
+}
+#else
+static void heap_walk_report(void) {}
+#endif
+
 static DWORD WINAPI census_main(void *unused) {
     (void)unused;
     hos_host_thread_register_self("hos memory census");
+    const char *hw = getenv("HOS_HEAP_WALK");
+    const int heap_walk_at = hw ? atoi(hw) : 0;
+    int elapsed = 0, heap_walked = 0;
     for (;;) {
         Sleep((DWORD)census_every * 1000);
+        elapsed += census_every;
+        if (heap_walk_at > 0 && !heap_walked && elapsed >= heap_walk_at) heap_walked = 1, heap_walk_report();
         GcCensus c;
         memset(&c, 0, sizeof c);
         census_figures(&c);
@@ -899,6 +1423,10 @@ static DWORD WINAPI census_main(void *unused) {
                     census_give_back = 0;
                 }
             }
+        }
+        {   /* ((Triforce, 12-01) the zero pages under freed imports (hos_mem.c), every pass whatever the RAM */
+            int64_t hos_mem_zero_give_back(uint64_t max_bytes);
+            hos_mem_zero_give_back(512ULL << 20);
         }
         if (!census_line) continue;
         hos_mem_census(&c);
@@ -916,7 +1444,7 @@ void hos_mem_census_start(void) {
     census_line = !(e && atoi(e) <= 0);
     census_every = e && atoi(e) > 0 ? atoi(e) : 5;
     census_give_back = g ? atoi(g) : 0;
-    if (!census_line && census_give_back <= 0) return;
+    if (!census_line && census_give_back <= 0) return;   /* ((Triforce, 12-01) the zero give-back runs on this thread too) */
     char every[32] = "off";
     if (census_line) snprintf(every, sizeof every, "every %d s", census_every);
     hos_log("mem: census %s; give-back %s (HOS_MEM_CENSUS, HOS_MEM_GIVE_BACK)", every,

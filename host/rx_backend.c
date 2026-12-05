@@ -3,8 +3,11 @@
    executable. Decided at rx_start, before any other rx_* call; a DLL that is missing or finds no usable Vulkan
    device leaves the WebGPU renderer in place (logged). */
 #include "hos.h"
+#include "oot_title_movie.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <emmintrin.h>   /* ((Triforce, 12-03) collect_in_plan: SSE2, every x86-64 */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -51,15 +54,22 @@ int hos_gpu_pools(uint64_t (*out)[2], int max);
 uint32_t hos_gpu_maps_generation(void);
 uint32_t nvn_vmap_generation(void);
 uint64_t hos_reserved_cpus(void);   /* hos_thread.c */
+uint64_t hos_nvn_call_lr(void);   /* ((Triforce, 12-03) nvn_native.c */
 extern float hos_aspect_ratio;      /* hos_main.c: the guest camera aspect applied at startup, or 0 */
 uint32_t hos_pad_raw(void);         /* nn_hid.c: the gamepads and the controls, for the Insert menu */
 int hos_binding(int set, int button, int slot);
 int hos_mic_count(void);            /* nn_audio_in.c: the microphones, for the Insert menu */
 const char *hos_mic_name(int index);
 void hos_mic_select(int mode, const char *name, int index);
+int hos_mic_test(int enabled, int *levels);   /* ((Triforce) 20: the Test microphone row) */
+int hos_prompts_live_parts(void);   /* ((Triforce) 23: prompts.c) */
+int hos_reset_binding(int button);   /* ((Triforce) 23: nn_hid.c, the Controls page's per-control reset) */
+int hos_rebind_control(int set, int button, int slot, int code, uint64_t approved, uint64_t *conflicts);
+int hos_binding_is_default(int button);
 void hos_bind(int set, int button, int slot, int code);
 int hos_prompts_face(void);         /* prompts.c */
 int hos_prompts_pad_face(void);
+#include "hos_screens.h"   /* ((Triforce) display.c: the connected screens, for the Insert menu's Output resolution) */
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 void hos_mark_written(const void *p, size_t n);
 #endif
@@ -154,9 +164,112 @@ static int64_t collect_in_fast(const uint64_t (*ranges)[2], int nranges, uint32_
     *pages = out;
     return (int64_t)n;
 }
+/* ((Triforce, 12-03) RX_VK_COLLECT_PLAN (default on; =0: collect_in_fast above): the same marks taken by a plan made once
+   for a list of ranges. A capture scans the same ~2,950 ranges (2.2 GB) at every submit, 7 a frame, most on the main
+   thread, which is the game loop's critical path: 0.07 ms each, 0.5 ms a frame. Warm in the cache it cost the same: the
+   time was the walk's branches at each range's ragged ends (~190 pages a range), not the reads. The plan is the 64-page
+   lines the ranges reach (one 64-byte line of marks each), ascending, each with a mask of its pages in the ranges, kept per
+   thread while the ranges are byte for byte the same (memcmp) and the guest size too; a line is four 16-byte loads ORed and
+   one test, a mark taken only where the line has one and the mask allows it. Same pages and the table left the same
+   (lab benchmark, 12-03: 62 -> 14 us warm, 90 -> 50 us with the table evicted); the pages come out in ascending order (the
+   walk gave them in range order: the same for the sorted lists the callers pass). SSE2 only: the host may be x86-64-v2 */
+static int collect_plan_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("RX_VK_COLLECT_PLAN");
+        v = !e || atoi(e) != 0;
+    }
+    return v;
+}
+typedef struct {
+    uint64_t *ranges;   /* (the list the plan was made from, compared at each call) */
+    int nranges, cap_ranges;
+    uint64_t gsize;
+    uint32_t *lines;    /* (line numbers: page >> 6, ascending, once each) */
+    uint64_t *masks;    /* (a bit a page of the line: in the ranges) */
+    size_t n, cap;
+} CollectPlan;
+static int plan_pair_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void collect_plan_build(CollectPlan *pl, const uint64_t (*ranges)[2], int nranges, uint64_t gsize) {
+    size_t m = 0, cap = 1024;
+    uint64_t *e = malloc(cap * 2 * sizeof *e);   /* (line, mask) pairs, sorted by line below and merged */
+    for (int r = 0; r < nranges; r++) {
+        const uint64_t hi = ranges[r][1] < gsize ? ranges[r][1] : gsize;
+        uint64_t p = ranges[r][0] >> 12, p1 = (hi + 4095) >> 12;
+        if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
+        while (p < p1) {
+            const uint64_t line = p >> 6, end = ((line + 1) << 6) < p1 ? (line + 1) << 6 : p1;
+            const unsigned a = (unsigned)(p & 63), z = (unsigned)(end - (line << 6));   /* (the line's pages [a, z)) */
+            const uint64_t mask = (z == 64 ? ~0ull : (1ull << z) - 1) & ~((1ull << a) - 1);
+            if (m == cap) e = realloc(e, (cap *= 2) * 2 * sizeof *e);
+            e[2 * m] = line, e[2 * m + 1] = mask, m++;
+            p = end;
+        }
+    }
+    int sorted = 1;   /* (the callers' lists come sorted: no sort then) */
+    for (size_t i = 1; i < m && sorted; i++) sorted = e[2 * i] >= e[2 * i - 2];
+    if (!sorted) qsort(e, m, 2 * sizeof *e, plan_pair_cmp);
+    if (pl->cap < m) {
+        pl->cap = m;
+        pl->lines = realloc(pl->lines, m * sizeof *pl->lines), pl->masks = realloc(pl->masks, m * sizeof *pl->masks);
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < m; i++) {
+        if (n && pl->lines[n - 1] == (uint32_t)e[2 * i]) pl->masks[n - 1] |= e[2 * i + 1];
+        else pl->lines[n] = (uint32_t)e[2 * i], pl->masks[n] = e[2 * i + 1], n++;
+    }
+    pl->n = n;
+    free(e);
+    if (pl->cap_ranges < nranges) pl->cap_ranges = nranges, pl->ranges = realloc(pl->ranges, (size_t)nranges * sizeof *ranges);
+    if (nranges) memcpy(pl->ranges, ranges, (size_t)nranges * sizeof *ranges);
+    pl->nranges = nranges, pl->gsize = gsize;
+}
+static int collect_plan_same(const CollectPlan *pl, const uint64_t (*ranges)[2], int nranges, uint64_t gsize) {
+    return pl->nranges == nranges && pl->gsize == gsize && pl->ranges && (!nranges || !memcmp(pl->ranges, ranges, (size_t)nranges * sizeof *ranges));
+}
+static int64_t collect_in_plan(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
+    /* (each collecting thread its own two: a thread that collects two lists (the captures' and the whole collection's)
+       keeps both rather than making them again in turn) */
+    static _Thread_local CollectPlan pls[2];
+    static _Thread_local int last;
+    const uint64_t gsize = hos_guest_size();
+    int k = last;
+    if (!collect_plan_same(&pls[k], ranges, nranges, gsize)) {
+        k ^= 1;
+        if (!collect_plan_same(&pls[k], ranges, nranges, gsize)) collect_plan_build(&pls[k], ranges, nranges, gsize);
+    }
+    last = k;
+    const CollectPlan pl = pls[k];
+    size_t n = 0, cap = 4096;
+    uint32_t *out = malloc(cap * sizeof *out);
+    const __m128i zero = _mm_setzero_si128();
+    const uint8_t *const marks = a64_dirty;
+    for (size_t i = 0; i < pl.n; i++) {
+        const uint8_t *q = marks + ((uint64_t)pl.lines[i] << 6);
+        if (i + 16 < pl.n) _mm_prefetch((const char *)(marks + ((uint64_t)pl.lines[i + 16] << 6)), _MM_HINT_T0);
+        /* (plain loads of bytes the game stores atomically, as the walks' skips: x86-64 byte loads are atomic) */
+        const __m128i a = _mm_loadu_si128((const __m128i *)q), b = _mm_loadu_si128((const __m128i *)(q + 16)),
+                      c = _mm_loadu_si128((const __m128i *)(q + 32)), d = _mm_loadu_si128((const __m128i *)(q + 48));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d)), zero)) == 0xFFFF) continue;
+        uint64_t nz = ~((uint64_t)(uint16_t)_mm_movemask_epi8(_mm_cmpeq_epi8(a, zero)) |
+                        (uint64_t)(uint16_t)_mm_movemask_epi8(_mm_cmpeq_epi8(b, zero)) << 16 |
+                        (uint64_t)(uint16_t)_mm_movemask_epi8(_mm_cmpeq_epi8(c, zero)) << 32 |
+                        (uint64_t)(uint16_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) << 48) & pl.masks[i];
+        while (nz) {
+            collect_take(((uint64_t)pl.lines[i] << 6) + (uint64_t)__builtin_ctzll(nz), &out, &n, &cap);
+            nz &= nz - 1;
+        }
+    }
+    *pages = out;
+    return (int64_t)n;
+}
 #endif
 static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
 #ifndef A64_MARK_ONE
+    if (collect_fast_on() && collect_plan_on()) return collect_in_plan(ranges, nranges, pages);
     if (collect_fast_on()) return collect_in_fast(ranges, nranges, pages);
 #endif
     size_t n = 0, cap = 4096;
@@ -275,13 +388,25 @@ static float host_wide_menus(uint32_t keep_mask) {   /* (MkwVkHost.wide_menus) *
     static int looked;
     if (!looked) looked = 1, forced = getenv("HOS_WIDE_KEEP");
     hos_wide_keep_mask = forced ? (uint32_t)strtoul(forced, NULL, 16) : keep_mask;
-    return hos_wide_margin;
+    /* ((Triforce) no sides beside the filled title movie, but those the row asks for beside a menu opened over it: both
+       asked every time, each says its own changes in the log) */
+    int rx_option(int id, int otherwise);
+    const int covers = oot_movie_cover_recent(), menu = oot_menu_over_movie() || rx_option(HOS_OPT_MODS_MUSIC, 0) == 2;
+    void hos_wide_ui_tick(void);   /* ((Triforce) host/hos_wide_ui.c: the HUD's and Extended menus' layout for the picture, each present) */
+    hos_wide_ui_tick();
+    return oot_wide_menu_margin(hos_wide_margin, covers, menu);
 }
+static int host_wide_backdrop(void) {
+    int rx_option(int id, int otherwise);
+    /* The renderer owns Mods over the title; no guest screen class reports it to oot_menu_screen_tick. */
+    return oot_menu_backdrop_runs() || rx_option(HOS_OPT_MODS_MUSIC, 0) == 2;
+}   /* (MkwVkHost.wide_backdrop) */
 int hos_mouse_pointer(MkwVkPointer *out);   /* display.c, posix/display_sdl.c */
 int hos_sdl_gyro_status(void);   /* pad_sdl.c */
 extern const char *hos_romfs_dir;   /* nn_fs.c, set by hos_main.c */
 static const char *host_romfs_dir(void) { return hos_romfs_dir; }
 #include "hos_bench.h"   /* ((Triforce) MkwVkHost.bench: benchmark mode's panel, hos_bench_state) */
+#include "audio_output_devices.h"   /* ((Triforce) 20: MkwVkHost.audio_output_*, the Audio tab's Output device row) */
 
 #ifdef _WIN32
 static unsigned char menu_key_press[256];
@@ -297,6 +422,18 @@ int hos_vk_take_key_press(int key) {
 #define host_take_key_press NULL
 #endif
 
+/* ((Triforce) MkwVkHost.screens: the window code's list, as the interface has a screen) */
+static int host_screens(MkwVkScreen *out, int cap) {
+    HosScreen list[16];
+    int n = hos_screens(list, cap < 16 ? cap : 16);
+    for (int i = 0; i < n; i++) {
+        memset(&out[i], 0, sizeof out[i]);
+        out[i].w = list[i].w > 0 ? (uint32_t)list[i].w : 0, out[i].h = list[i].h > 0 ? (uint32_t)list[i].h : 0;
+        out[i].opens = list[i].opens;
+        snprintf(out[i].name, sizeof out[i].name, "%s", list[i].name);
+    }
+    return n;
+}
 static const MkwVkHost vk_host = {
     MKWVK_API_VERSION, host_log, hos_guest_base, hos_guest_size, hos_gpu_ptr, nvn_gpu_guest, nvn_gpu_read,
     nvn_gpu_write, host_collect, host_free_pages, host_mark_written, hos_ticks, hos_now_ns, nvn_tex_layout,
@@ -304,7 +441,12 @@ static const MkwVkHost vk_host = {
     hos_gpu_maps_generation, nvn_vmap_generation, hos_reserved_cpus, host_collect_in, host_guest_alloc,
     host_watch_guest_writes, hos_pad_raw, hos_binding, hos_bind, host_aspect_ratio, host_take_key_press,
     hos_mouse_pointer, hos_mic_count, hos_mic_name, hos_mic_select, hos_sdl_gyro_status, hos_log_flush, hos_prompts_face,
-    host_romfs_dir, host_wide_menus, hos_bench_state, hos_prompts_pad_face,
+    host_romfs_dir, host_wide_menus, hos_bench_state, hos_prompts_pad_face, host_screens, host_wide_backdrop,
+    hos_audio_output_count, hos_audio_output_info, hos_audio_output_select, hos_audio_output_state,   /* ((Triforce) 20) */
+    hos_mic_test,
+    hos_prompts_live_parts,   /* ((Triforce) 23: the button prompts' live part, host/prompts.c) */
+    hos_reset_binding, hos_rebind_control, hos_binding_is_default,   /* ((Triforce) 23: the Controls page, host/nn_hid.c) */
+    hos_nvn_call_lr,   /* ((Triforce, 12-03) host/nvn_native.c: the readbacks read late by call site */
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
@@ -400,12 +542,25 @@ void hos_guest_io_end(int held) {
    has nothing left, or there is none. Both back end calls are found by name, as the lazy write-back's; without them nothing is
    told and the wait returns at once */
 static void (*volatile submit_waits_fn)(const uint64_t *, int);   /* (the back end's mkwvk_submit_waits, once it runs) */
+/* ((Triforce, 11-22, the performance audit's THREAD-25) the back end's mkwvk_invalidate_quick, once it runs: rx_nvn_invalidate) */
+static int (*volatile invalidate_quick_fn)(uint64_t, uint64_t);
 static int (*volatile replay_idle_wait_fn)(uint64_t);
 int rx_async_replay(void) {
     static volatile int on = -1;
     if (on < 0) {
         const char *e = getenv("RX_VK_ASYNC");
-        on = e && atoi(e) != 0;
+        if (e) {
+            on = atoi(e) != 0;
+        } else if (vk && vk->option) {
+            /* ((Triforce) unset: the renderer's answer, resolved once (HOS_OPT_RENDER_THREAD: the Debug tab's Threaded rendering
+               row or RX_VK_THREADED, gpu/vk/threaded_rendering.h; Auto by default, Off 0 as before) */
+            on = vk->option(HOS_OPT_RENDER_THREAD) > 0;
+        } else {
+            /* (asked before the renderer runs: hos_reserved_cpus at its device's pick. RX_VK_THREADED=1 or on says it already;
+               otherwise off for now, and asked again) */
+            const char *t = getenv("RX_VK_THREADED");
+            return t && (!strcmp(t, "1") || !_stricmp(t, "on"));
+        }
     }
     return on;
 }
@@ -427,7 +582,18 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
     memcpy(slash + 1, dll, strlen(dll) + 1);
     HMODULE m = LoadLibraryA(path);
     if (!m) {
+#ifdef _WIN32
         hos_log("rx: RX_BACKEND=vulkan, but %s did not load (%lu): WebGPU", path, GetLastError());
+#else   /* ((Triforce, 11-24, after Source A's) why, as dlerror() said: a missing file, a glibc too old, a wrong ELF class. The
+           line names the file LoadLibraryA opened (the .so) and drops dlerror()'s leading "<that file>: ", so the path,
+           home folder included, is in it once. Linux has no WebGPU: nothing is drawn) */
+        char *ext = strrchr(path, '.');
+        if (ext && !strcmp(ext, ".dll")) strcpy(ext, ".so");
+        const char *why = hos_load_error();
+        const size_t n_path = strlen(path);
+        if (!strncmp(why, path, n_path) && !strncmp(why + n_path, ": ", 2)) why += n_path + 2;
+        hos_log("rx: RX_BACKEND=vulkan, but %s did not load (%s): nothing is drawn", path, why);
+#endif
         return NULL;
     }
     vk_module = m;
@@ -455,6 +621,8 @@ int rx_start(void *hwnd) {
             /* (Triforce: the replay thread's two calls, rx_async_replay above; a back end without them has none) */
             submit_waits_fn = (void (*)(const uint64_t *, int))(void *)GetProcAddress(vk_module, "mkwvk_submit_waits");
             replay_idle_wait_fn = (int (*)(uint64_t))(void *)GetProcAddress(vk_module, "mkwvk_replay_idle_wait");
+            /* ((Triforce, THREAD-25) an invalidate with nothing to wait for; a back end without it is asked nothing) */
+            invalidate_quick_fn = (int (*)(uint64_t, uint64_t))(void *)GetProcAddress(vk_module, "mkwvk_invalidate_quick");
             hos_log("rx: renderer: %s (%s)", eden ? "Eden's" : "Vulkan", dll);
             flush_early();
             return 1;
@@ -474,6 +642,9 @@ int rx_prepare_shaders(void) {
 /* (hookshot) the window is being closed: a back end still preparing its shaders stops and keeps what it made first (a few
    seconds at most). One without the export (an older one) has nothing to keep */
 void rx_close_asked(void) {
+    /* ((Triforce) first, before anything that takes time: the player asked to quit, so however the process ends from here
+       (a second close of a window that stopped answering) it is no crash (host/hos_crash_record.c, hos_crash_dialog.h) */
+    { void hos_crash_quit_asked(void); hos_crash_quit_asked(); }
     if (!vk_module) return;
     void (*close_asked)(void) = (void (*)(void))(void *)GetProcAddress(vk_module, "mkwvk_close_asked");
     if (close_asked) close_asked();
@@ -524,19 +695,32 @@ void rx_nvn_present(const nvn_tex *t, const int crop[4]) {
    the Halton (2, 3) sequence, over as many frames as the upscaler's scale wants (HOS_OPT_DLSS_JITTER_PHASES: gpu/vk/dlss_math.h
    dlss_jitter_phases, 8 for DLAA up to 64). */
 int hos_dlss_jitter_clip(uint64_t projection, float out[2]) {
+    /* ((Triforce, version 22) the renderer's sample whole (jitter_sample): the size and the sequence's length asked one at a
+       time were three answers a resize or a scale change could fall between. And the frame's cache under a lock of its
+       own, the frame read under it: two views asking at once never take a cache still being filled, or one rolled back to
+       an older frame. A renderer without it: the three questions, as before) */
+    static SRWLOCK lock = SRWLOCK_INIT;
     static LONG at = -1;
-    static float w, h;
-    static int phases;
+    static MkwVkJitter jitter;
+    MkwVkJitter sample;
+    AcquireSRWLockExclusive(&lock);
     const LONG frame = presents;
     if (frame != at) {   /* (asked once a frame: the renderer's lock is not taken for every view) */
         at = frame;
-        w = (float)rx_option(HOS_OPT_DLSS_JITTER_W, 0), h = (float)rx_option(HOS_OPT_DLSS_JITTER_H, 0);
-        phases = rx_option(HOS_OPT_DLSS_JITTER_PHASES, 16);
+        jitter = (MkwVkJitter){0};
+        if (vk && vk->jitter_sample) {
+            vk->jitter_sample(&jitter);
+        } else {
+            jitter.width = (uint32_t)rx_option(HOS_OPT_DLSS_JITTER_W, 0), jitter.height = (uint32_t)rx_option(HOS_OPT_DLSS_JITTER_H, 0);
+            jitter.phases = (uint32_t)rx_option(HOS_OPT_DLSS_JITTER_PHASES, 16);
+        }
     }
+    sample = jitter;
+    ReleaseSRWLockExclusive(&lock);
     float p[16];
     memcpy(p, GP(projection), sizeof p);
     extern volatile float hos_wide_ratio;
-    return dlss_jitter_clip(p, hos_wide_ratio, (unsigned)frame, phases, w, h, out);
+    return dlss_jitter_clip(p, hos_wide_ratio, (unsigned)frame, (int)sample.phases, (float)sample.width, (float)sample.height, out);
 }
 static void forward(const early_call *c) {
     switch (c->kind) {
@@ -596,9 +780,30 @@ void rx_nvn_texture_created(const nvn_tex *t) {
     if (vk && vk->nvn_texture_created) vk->nvn_texture_created(t);
 }
 void rx_nvn_program_released(const nvn_prog *p) { vk ? vk->nvn_program_released(p) : wgr_nvn_program_released(p); }
+/* ((Triforce, 12-03) the game may run one frame ahead of the GPU now (host/nvn_native.c): the Vulkan back end's answer; never
+   with the WebGPU renderer, nor a back end without the call */
+int rx_nvn_ahead_ok(void) { return vk && vk->nvn_ahead_ok ? vk->nvn_ahead_ok() : 0; }
+void rx_nvn_program_created(const nvn_prog *p) {
+    if (vk && vk->nvn_program_created) vk->nvn_program_created(p);
+}
+/* ((Triforce, 11-21, the performance audit's THREAD-20, after Source A's) ReadTexels and WriteTexels reach the back end, which
+   waits for all the GPU work submitted (its finish) and then for the replay's lock: a GPU drain of 6 ms and more, at an
+   area's arrival and at boot, where the game calls them from its loading threads. The thread kept its virtual core through
+   that wait, and the game threads allowed only on that core waited with it, up to the 250 ms escape. No guest code runs in
+   the call, so the core is given up for it, as around rx_nvn_invalidate below. HOS_TEXELS_KEEP_CORE=1: kept, as before */
+static int texels_keep_core(void) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *e = getenv("HOS_TEXELS_KEEP_CORE");
+        keep = e && atoi(e) != 0;
+    }
+    return keep;
+}
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,
                         size_t row, size_t img) {
+    const int away = texels_keep_core() ? 0 : hos_vcore_away();
     vk ? vk->nvn_read_texels(t, level, layer0, r, dst, row, img) : wgr_nvn_read_texels(t, level, layer0, r, dst, row, img);
+    if (away) hos_vcore_back();
 }
 void rx_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src,
                          size_t row, size_t img) {
@@ -620,10 +825,18 @@ void rx_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, cons
             }
         }
     }
+    /* ((Triforce, 11-21, THREAD-20) as the read: no core held through the back end's wait. The early path above never waits) */
+    const int away = texels_keep_core() ? 0 : hos_vcore_away();
     vk ? vk->nvn_write_texels(t, level, layer0, r, src, row, img)
        : wgr_nvn_write_texels(t, level, layer0, r, src, row, img);
+    if (away) hos_vcore_back();
 }
 void rx_nvn_invalidate(uint64_t gpu, uint64_t size) {
+    /* ((Triforce, 11-22, the performance audit's THREAD-25, after Source A's) The game invalidates each shape's 64-byte
+       occlusion slot, per view, and nearly none of those calls has anything to wait for; each gave the core up and queued
+       for it again. The back end is asked first, without a lock and without a wait (gpu/vk/page_marks.h has what it
+       looks at): 1, and the call is left out with the core kept. It answers 0 unless RX_VK_INVALIDATE_QUICK=1 */
+    if (vk && invalidate_quick_fn && invalidate_quick_fn(gpu, size)) return;
     /* The callback can wait for replay or GPU write-back: let another guest thread use this core meanwhile. */
     const int away = hos_vcore_away();
     int hos_ft_on(void);
@@ -662,6 +875,19 @@ int rx_guest_release(uint64_t lo, uint64_t hi, int (*release)(uint64_t lo, uint6
     if (away) hos_vcore_back();
     return r == 1 ? 1 : 0;
 }
+/* ((Triforce, 12-01) The ranges of guest memory whose Vulkan imports were freed since the last ask (the back end's
+   mkwvk_freed_ranges, found by name): hos_mem.c hos_mem_zero_give_back looks there for pages to give back. The count, 0 when
+   there is no such back end */
+int rx_freed_ranges(uint64_t (*out)[2], int max) {
+    if (!vk || max <= 0) return 0;
+    static int (*volatile fn)(uint64_t (*)[2], int);
+    static volatile int looked;
+    if (!looked) {
+        fn = (int (*)(uint64_t (*)[2], int))(void *)GetProcAddress(vk_module, "mkwvk_freed_ranges");
+        looked = 1;
+    }
+    return fn ? fn(out, max) : 0;
+}
 /* (Triforce) The census's second line (mkw_glue.c census_main): the Vulkan back end's big holders of memory, as text (its
    mkwvk_memory_holders, found by name). Its length, 0 when there is none */
 int rx_memory_holders(char *out, size_t n) {
@@ -676,8 +902,54 @@ int rx_memory_holders(char *out, size_t n) {
     return fn ? fn(out, n) : 0;
 }
 /* (nvn_native.c: the CPU set an event's value) in order with the submits, for the GPU's waits on it */
-int rx_option(int id, int otherwise) { return vk && vk->option ? vk->option(id) : otherwise; }
+/* (Triforce) An input recording's playback answers the Debug tools rows it holds (host/input_movie.c): the player's menu
+   changes nothing in a replay, nor the replay the player's menu. With nothing played, one atomic load */
+#include "input_movie.h"
+_Static_assert(MOVIE_OPT_HEARTS == HOS_OPT_CHEAT_HEARTS && MOVIE_OPT_FLIGHT == HOS_OPT_CHEAT_FLIGHT &&
+               MOVIE_OPT_CAMERA == HOS_OPT_CHEAT_CAMERA && MOVIE_OPT_SPEED == HOS_OPT_CHEAT_SPEED &&
+               MOVIE_OPT_DAMAGE == HOS_OPT_DAMAGE_TAKEN, "host/input_movie.h's Debug tools rows are vk_api.h's");
+int hos_input_movie_option(int id, int *v);
+int rx_option(int id, int otherwise) {
+    int v;
+    if (hos_input_movie_option(id, &v)) return v;
+    return vk && vk->option ? vk->option(id) : otherwise;
+}
+/* ((Triforce, 11-22, N64 Classic) the cursor under its TV's curve: where the game's picture under it was drawn (vk_api.h
+   screen_point); as it is without the renderer's answer */
+void rx_screen_point(int *x, int *y, int w, int h) { if (vk && vk->screen_point) vk->screen_point(x, y, w, h); }
 void rx_option_set(int id, int value) { if (vk && vk->option_set) vk->option_set(id, value); }
+/* ---- (Triforce) the control bridge (host/control.c, HOS_CONTROL): the Vulkan back end's, none with WebGPU (0) ---- */
+#include "control.h"
+int rx_control_frame_info(int64_t *presents, int64_t *draws, int *width, int *height) {
+    if (!vk || !vk->frame_info) return 0;
+    vk->frame_info(presents, draws, width, height);
+    return 1;
+}
+int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx) {
+    return vk && vk->shot ? vk->shot(path, after, done, ctx) : 0;
+}
+#define CTL_SAME(f) (sizeof ((HosControlSetting *)0)->f == sizeof ((MkwVkSetting *)0)->f)
+_Static_assert(CTL_SAME(key) && CTL_SAME(name) && CTL_SAME(text) && CTL_SAME(tab), "control.h and vk_api.h: one setting");
+#undef CTL_SAME
+static void control_setting_copy(HosControlSetting *to, const MkwVkSetting *from) {   /* (the same fields, field by field) */
+    memcpy(to->key, from->key, sizeof to->key), memcpy(to->name, from->name, sizeof to->name);
+    memcpy(to->text, from->text, sizeof to->text), memcpy(to->tab, from->tab, sizeof to->tab);
+    to->value = from->value, to->lo = from->lo, to->hi = from->hi, to->step = from->step;
+    to->restart = from->restart, to->fixed = from->fixed;
+}
+int rx_control_setting(int index, HosControlSetting *out) {
+    MkwVkSetting s;
+    if (!vk || !vk->setting || !vk->setting(index, &s)) return 0;
+    control_setting_copy(out, &s);
+    return 1;
+}
+int rx_control_setting_set(const char *key, int value, HosControlSetting *out) {
+    MkwVkSetting s;
+    memset(&s, 0, sizeof s);
+    const int r = vk && vk->setting_set ? vk->setting_set(key, value, &s) : 0;
+    if (r) control_setting_copy(out, &s);
+    return r;
+}
 void rx_nvn_event_signal(uint64_t gpu, uint32_t value) {
     if (vk && vk->nvn_event_signal) vk->nvn_event_signal(gpu, value);
 }

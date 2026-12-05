@@ -38,10 +38,18 @@ struct PipeNote {
 struct PredictPlan {
     uint64_t prog, variant, vertex_note, output_note;
 };
+/// ((Triforce, 11-22, the performance audit's PIPE-44) What a prediction left out, for its line: noted variants the programs'
+/// file has no face for, and vertex layouts that did not fit their program's inputs (RX_VK_PREDICT_TYPES=1: predict_types.h)
+struct PredictCounts {
+    size_t no_face = 0, misfits = 0;
+};
 std::vector<std::unique_ptr<PipeNote>> predict_pipelines(const std::vector<std::unique_ptr<PipeNote>>& notes, size_t* programs,
-                                                         std::vector<PredictPlan>* plan = nullptr);
+                                                         std::vector<PredictPlan>* plan = nullptr, PredictCounts* counts = nullptr);
 std::vector<std::unique_ptr<PipeNote>> predict_rebuild(const std::vector<std::unique_ptr<PipeNote>>& notes,
                                                        const std::vector<PredictPlan>& plan);
+/// ((Triforce, 11-21, PIPE-83) One predicted pipeline's note into n, of the note V whose vertex layout and the note O whose
+/// targets and state it takes: what predict_rebuild makes of each plan entry
+void predicted_into(PipeNote& n, const PipeNote& V, const PipeNote& O, uint64_t prog, uint64_t variant);
 }
 
 #include <functional>
@@ -71,6 +79,9 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);
 /// The timeline value the recording this thread is making signals (0: none begun): what an upscaler's context was last used by,
 /// so that it is destroyed only once the GPU is past it (vk_ffx3.cpp)
 uint64_t draw_recording_value();
+/// ((Triforce, 11-21, the performance audit's REPLAY-04) the slot's descriptor pools and grown streams reset now, before the
+/// recording's first packet, so that draw_begin_recording finds it done (vk_draw.cpp)
+void draw_slot_reset(int slot);
 /// Publish CPU writes from this slot's used streams before its commands reach the GPU (also for worker slots).
 void draw_flush_recording(int slot);
 /// The recording's stream still holds [at, at + n) in the mapping at base (a reset starts used over)
@@ -80,6 +91,7 @@ void end_pass(VkCommandBuffer cmd);
 /// (Triforce) RX_VK_SPLIT_BARRIER (barrier_rules.h, vk_replay.cpp maybe_split): before a part's split ends the pass, whether one
 /// is open (not with the parallel replay); its targets and what its draws sampled and wrote kept for pass_carry_resume
 bool pass_carry_take();
+bool draw_pass_open();   // ((Triforce) Threaded rendering's parts, vk_replay.cpp maybe_split: this thread's render pass open)
 /// The pass pass_carry_take kept, begun again on cmd (the next part's) with its targets behind vk_texture.cpp pass_resume_barrier,
 /// with what its draws sampled and wrote: draw_hazards and clear_after_draws go on as in one pass. go: false drops it (the split
 /// went the old way, with full barriers)
@@ -120,7 +132,17 @@ uint64_t replay_stream_pos();
 extern bool occ_live;
 void occ_draw_enter();
 void occ_draw_begin(VkCommandBuffer cmd);
+/// ((Triforce, 11-22, GPUWORK-01) a draw that writes colour, its pass open, before occ_draw_begin: counted, and with
+/// RX_VK_OCC_DEPTH_ONLY the count it falls in is given up)
+void occ_draw_colour(VkCommandBuffer cmd);
+/// ((Triforce, 11-22, DESC-82) whether the thread's count has a query open now (after occ_draw_begin); RX_VK_OCC_LEAN=3, the
+/// census of the colour-off draws such a query counts (occ_lean.h), on: vk_draw.cpp)
+bool occ_counting();
+bool occ_lean_census_on();
 void occ_draw_issued();
+/// ((Triforce, 11-22, PIPE-29) whether this thread's draws are inside a samples-passed count now: draw()'s depth budget waits
+/// for those (a draw left out there changes what the count says)
+bool occ_counting_now();
 void occ_pass_end(VkCommandBuffer cmd);
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);
@@ -151,6 +173,9 @@ uint64_t ub_generation();
 /// A background thread (shader translation, pipeline builds) reads guest memory from the captures only, never the stream's
 /// uniform updates: that list is the replay's, which grows and is pruned while such a thread runs
 void ub_thread_off();
+/// ((Triforce) the Debug tab's Descriptor reuse and Sampler cache rows as the menu has them: they apply in play (vk_menu.cpp
+/// menu_tick, each frame). RX_VK_DESC_SLOTGEN and RX_VK_SAMPLER_CACHE hold them for a run
+void menu_debug_rows(int descriptor_reuse, int sampler_cache);
 /// The pipeline cache to disk (force: whatever was built since the last save; else only after a few new ones)
 void pipeline_cache_save(bool force);
 /// (Triforce) Once a present, on its thread: the fast-linked pipelines whole builds have replaced are destroyed once no draw
@@ -162,7 +187,7 @@ void memory_trial_orderly_end();
 /// The stream's uniform updates (UPDATE_UB, vk_replay.cpp) that overlap [addr, addr + n) and may not be in guest
 /// memory yet when the GPU reads it: a copy of the range with them applied, at the offset alloc returns in the
 /// recording's stream (mapped at base), or UINT64_MAX when none overlaps
-uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, const std::function<uint64_t(uint64_t)>& alloc);
+uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(uint64_t, uint64_t), uint64_t align);
 /// Guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
 

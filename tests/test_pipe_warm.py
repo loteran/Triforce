@@ -56,6 +56,7 @@ FIXTURE = r"""
 #include <vector>
 #include "pipe_warm.h"
 #include "pipe_order.h"
+#include "pipe_ahead.h"   // ((Triforce, 11-22, PIPE-81) order_met counts where first-drawn pipelines stand)
 namespace pipe_order = mkwvk::pipe_order;   // (vk_draw.cpp's code is inside mkwvk)
 #define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 using VkPipeline = uint64_t;
@@ -593,13 +594,13 @@ def check_source(draw, shader):
     for need in ('pipe_warm::opt_in(getenv("RX_VK_COMPUTE_WARM"))', "dev.vk13.pipelineCreationCacheControl", "taau_key(p.key)",
                  "!warm_computes.count(p.key) || !warm_computes_made.first(mix(p.key, p.variant))", "VkComputePipelineCreateInfo ci = compute_create_info(p);",
                  "ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;",
-                 "guarded_compute(pcache_use().cache, &ci, &made)", "p.compute_pipeline = made;",
+                 "guarded_compute(pcache_use().cache, &ci, &made)", "std::atomic_ref<VkPipeline>(p.compute_pipeline).store(made, std::memory_order_release);",
                  "p.compute_state.store(2, std::memory_order_release);"):
         if need not in comp:
             raise SystemExit("vk_draw.cpp warm_compute lacks: " + need)
     disp = between(draw, "void dispatch(VkCommandBuffer cmd, NvnState& s,", "\n}\n")
     if "const auto info = [](const Program& q) { return compute_create_info(q); };" not in disp or \
-            disp.index("if (!compute_wait && !p.compute_pipeline") > disp.index("compute_create_info("):
+            disp.index("if (!compute_wait && !cpipe()") > disp.index("compute_create_info("):
         raise SystemExit("vk_draw.cpp dispatch does not make its compute pipeline as the warm does, or makes one it has")
     if 'if (pipe_warm::opt_in(getenv("RX_VK_COMPUTE_WARM"))) warm_computes.insert(computes.begin(), computes.end());' not in index:
         raise SystemExit("vk_draw.cpp warm_index_set does not keep the compute programs play dispatched")
@@ -625,7 +626,8 @@ def check_source(draw, shader):
             or "readahead_wait_stats(&raw_n, &raw_ns);" not in replay:
         raise SystemExit("the stall line does not split the dispatches' time, or lacks the waits for the read-ahead")
     disp_pick = disp.index("const Program* cp = program_for(s, ProgramKind::Compute, types);")
-    if not disp.index("const auto t_pick = std::chrono::steady_clock::now();") < disp_pick < disp.index("st_disp_pick_ns +=") or \
+    # ((11-22, DESC-30) the pick's time is the change of prof_t.exact across it: a clock pair only under prof_full)
+    if not disp.index("const int64_t x_pick = prof_t.exact;") < disp_pick < disp.index("st_disp_pick_ns +=") < disp.index("prof_t.exact - x_pick") or \
             not disp.index("pipe_clock{") < disp.index("ensure_layout(p);") < disp.index("pipe_clock.stop();") < disp.index("end_pass(cmd);"):
         raise SystemExit("vk_draw.cpp dispatch: the program pick or the first layout and pipeline are not what is timed")
     for need in ("`RX_VK_PIPELINE_WARM=0` or `1`", "`RX_VK_PIPELINE_WARM_FOLLOW=1`", "`RX_VK_COMPUTE_WARM=1`"):

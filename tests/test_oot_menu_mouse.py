@@ -17,7 +17,11 @@ list of the title's 60 x 60 marks a row is hit across the line and in the gaps b
 focus down a row with the setter, without the pad. On the R button's item choice (a carousel) the wheel presses the
 D-pad's right (down) and left (up), a notch each, one after another, and the mouse is not freed (it stays the
 camera's). With the cursor hidden (R held counts as the pad in use) the wheel still moves a list, and moving the mouse
-points at nothing. Once frames go on with no menu holding the mouse, the window is told at once.
+points at nothing. A left press on a panel page is a click at its release, and none when the button was let go
+while the pointer was away (another window in front). Once frames go on with no menu holding the mouse, the window is
+told at once. (Triforce) A replay (HOS_INPUT_PLAY) gives the recording's menu choices, not the mouse's: a focus only to a
+button in the screen's list (a guest address from a file: never handed to the game's setter otherwise), an item key only
+to one of Key Items' items and the page's setter; any other is counted as not met.
 (Triforce) The game's Options screen has the mouse with no focused button found, and as the screen that came last when its
 address held another screen before (another vtable). Its rows' kinds are read from the screen's three lists of widgets (the
 button from a widget through the game's look-up f_80df5410, a fake here): a click on a plate is A, on a toggle's value Left
@@ -62,6 +66,15 @@ enum { HOS_OPT_GAME_OPTIONS = 48 };
 enum { HOS_OPT_MODS_LIST = 150, HOS_OPT_MODS_X0, HOS_OPT_MODS_X1, HOS_OPT_MODS_Y0, HOS_OPT_MODS_Y1, HOS_OPT_MODS_PITCH, HOS_OPT_MODS_ENTER,
        HOS_OPT_MODS_SELECTED, HOS_OPT_MODS_PRESS };
 enum { HOS_MODS_LIST_SHOWN = 1, HOS_MODS_LIST_LAST_FOCUSED = 2, HOS_MODS_LIST_TITLE = 4 };
+enum { HOS_OPT_MODS_ALPHA = 162 };
+"""
+
+# (included first in both files: the key state the menu reads is the fixture's)
+KEYS_H = r"""
+#pragma once
+#include <windows.h>
+SHORT fake_key_state(int vk);
+#define GetAsyncKeyState fake_key_state
 """
 
 FIXTURE = r"""
@@ -85,6 +98,10 @@ void hos_oot_menu_tick(Ctx *c, uint64_t screen);
 static int ptr_x = 1920, ptr_y = 1080, wheel_next;
 static uint32_t pressed_next;
 static int pointer_hidden;   /* (the cursor hidden while the pad is in use: the wheel only) */
+static int pointer_away;   /* (outside the window, or another window in front: no pointer) */
+/* the left button held, as GetAsyncKeyState reads it (KEYS_H puts this in its place: not the desk's own mouse) */
+static int left_held;
+SHORT fake_key_state(int vk) { return vk == VK_LBUTTON && left_held ? (SHORT)0x8000 : 0; }
 static int menu_frees, menu_gone;   /* (the game's menus' mouse: freed for a menu's frame; their close told) */
 void hos_mouse_game_menu(void) { menu_frees++; }
 void hos_mouse_game_menu_gone(void) { menu_gone++; }
@@ -96,16 +113,49 @@ void rx_option_set(int id, int value) {
     if (id == HOS_OPT_GAME_OPTIONS) game_options_said = value;
 }
 int rx_option(int id, int otherwise) { return id == HOS_OPT_MODS_SELECTED ? mods_selected : otherwise; }
+int hos_save_files_on(void) { return 0; }   /* ((Triforce) no save files here: no Save Select under Mods (tests/test_save_files.py)) */
 int hos_mouse_wheel_take(void) { const int w = wheel_next; wheel_next = 0; return w; }   /* (the wheel only, mouse kept) */
 int hos_mouse_game_pointer(int *x, int *y, int *w, int *h, uint32_t *pressed, int *wheel) {
     *x = ptr_x, *y = ptr_y, *w = 3840, *h = 2160, *pressed = pressed_next, *wheel = wheel_next;
     pressed_next = 0, wheel_next = 0;
-    return pointer_hidden ? 2 : 1;
+    if (pointer_away) *pressed = 0, *wheel = 0;
+    return pointer_away ? 0 : pointer_hidden ? 2 : 1;
 }
+/* ((Triforce, 11-22) N64 Classic's TV's curve (rx_backend.c): no TV here, the point as it is */
+void rx_screen_point(int *x, int *y, int w, int h) { (void)x, (void)y, (void)w, (void)h; }
 static char taps[1024];
 void hos_hid_tap(const char *press) { strncat(taps, press, sizeof taps - strlen(taps) - 2), strcat(taps, ";"); }
+/* ((Triforce) the Skip title screen row, host/oot_autoload.c: Off here, the menus as a player has them) */
+int hos_oot_autoload_wants(void) { return 0; }
+int hos_oot_autoload_menu(uint64_t vt, int focused_entry) { (void)vt, (void)focused_entry; return 0; }
 void hos_hid_stick(int lx, int ly, int rx, int ry, int hold_ms) { (void)lx, (void)ly, (void)rx, (void)ry, (void)hold_ms; }
 void hos_hid_drag(int dx, int dy, int right) { (void)dx, (void)dy, (void)right; }
+/* ((Triforce) host/input_movie.c: what the mouse asked of the game is offered to a recording; a replay's choices are
+   movie_q's, given to their screen while movie_playing, each said met or not) */
+#include "input_movie.h"
+static int movie_focus, movie_items;
+void hos_input_movie_menu(int kind, uint64_t screen, uint64_t button, const char *key) {
+    (void)screen, (void)button, (void)key;
+    if (kind == 1) movie_focus++;
+    else movie_items++;
+}
+static int movie_playing, movie_met, movie_missed, movie_qn, movie_qi;
+static MovieMenu movie_q[8];
+static void movie_queue(uint64_t screen, int kind, uint64_t button, const char *key) {
+    MovieMenu *m = &movie_q[movie_qn++];
+    memset(m, 0, sizeof *m);
+    m->screen = screen, m->kind = (uint8_t)kind, m->button = button;
+    if (key) snprintf(m->key, sizeof m->key, "%s", key);
+}
+int hos_input_movie_menu_take(uint64_t screen, MovieMenu *out) {
+    while (movie_qi < movie_qn) {
+        const MovieMenu *m = &movie_q[movie_qi++];
+        if (m->screen == screen) return *out = *m, 1;
+    }
+    return 0;
+}
+void hos_input_movie_menu_done(int met) { if (met) movie_met++; else movie_missed++; }
+int hos_input_movie_playing(void) { return movie_playing; }
 static uint64_t focus_asked, focus_screen;
 static int focus_calls;
 /* (a focus change reported from another of the game's threads while the setter runs: the hook there must not wait for
@@ -130,7 +180,11 @@ static void focus_setter(Ctx *c) {
 static uint64_t get64(uint64_t a);
 /* (Triforce) the game's look-up of an Options row's button from its widget's pane (f_80df5410): here the pane's first word */
 static void find_button(Ctx *c) { c->x[0] = get64(c->x[0]); }
-A64Fn a64_lookup(uint64_t addr) { return addr == 0x8088ffc0ULL ? focus_setter : addr == 0x80df5410ULL ? find_button : NULL; }
+static int item_calls;   /* ((Triforce) Key Items' setter, f_833fda00: the page's refresh from its key buffer) */
+static void item_setter(Ctx *c) { (void)c, item_calls++; }
+A64Fn a64_lookup(uint64_t addr) {
+    return addr == 0x8088ffc0ULL ? focus_setter : addr == 0x80df5410ULL ? find_button : addr == 0x833fda00ULL ? item_setter : NULL;
+}
 
 static uint64_t alloc(size_t n) { const uint64_t a = heap_top; heap_top += (n + 15) & ~(size_t)15; return a; }
 static void put64(uint64_t a, uint64_t v) { memcpy(GP(a), &v, 8); }
@@ -160,6 +214,7 @@ static uint64_t button_new(uint64_t s, float x, float y, float w, float h) {
     const uint64_t entry = alloc(64), button = alloc(128), box = alloc(0x200);
     put64(entry + 24, button), put64(entry + 8, s + 136), put64(button + 0x58, box);
     putf(box + 0x28, 1), putf(box + 0x38, 1), putf(box + 0x4c, x), putf(box + 0x50, y);
+    putf(box + 0x78, 1);   /* ((11-20) the button's alpha, as the game has it for a list that shows: mods_list_tick) */
     putf(box + 0x84, -w / 2), putf(box + 0x88, -h / 2), putf(box + 0x8c, w), putf(box + 0x90, h);
     uint64_t node = s + 144;   /* (the link to the head: the last node's +8, or the first's at +144) */
     while (get64(node) != s + 136) node = get64(node) + 8;
@@ -336,6 +391,28 @@ int main(void) {
     wheel_next = -1;
     frame(choice, -300, 0);
     CHECK(!strcmp(taps, "0.000:RIGHT/60;"));
+
+    /* A panel page's click is at the release. Key Items: the left button pressed on the R sign and let go there is R */
+    const uint64_t key_items = screen_new(0x84c07798ULL);
+    reset();
+    pressed_next = HOS_MOUSE_LEFT, left_held = 1;
+    frame(key_items, 950, 1000);
+    left_held = 0;
+    frame(key_items, 950, 1000);
+    CHECK(!strcmp(taps, "0:R/75;"));
+    /* pressed there, then another window in front (Alt-Tab) and the button let go there: back on the page, no click */
+    reset();
+    pressed_next = HOS_MOUSE_LEFT, left_held = 1;
+    frame(key_items, 950, 1000);
+    pointer_away = 1;
+    frame(key_items, 950, 1000);
+    left_held = 0;
+    frame(key_items, 950, 1000);
+    pointer_away = 0;
+    frame(key_items, 950, 1000);
+    frame(key_items, 950, 1000);
+    CHECK(taps[0] == 0);
+    clock_ns += 2000000000LL;   /* (2 s on: Key Items' screen is gone before the next ones) */
 
     /* (Triforce) The game's Options screen, at the address another screen ran at before (another vtable), opened over a list
        that still runs with its focus (first seen after that other screen): the Options came last, and the mouse is its own
@@ -516,6 +593,34 @@ int main(void) {
     clock_ns += 300000000LL;
     frame(opts, 0, 0);
     CHECK(game_options_said == 1);
+
+    /* ((Triforce) A replay: a screen with a button and Key Items' key buffer (+760, its room at +768, browsing: +840 0).
+       The recording's choices: a focus to its button; to an address that is no button of it, and to another screen's
+       button (a file's guest addresses); an item key that is none of Key Items', and one that is. Only the button and the
+       item reach the game's setters, the other three are not met; the mouse's own pointing does nothing meanwhile) */
+    clock_ns += 2000000000LL;
+    const uint64_t replay = screen_new(0x84c0baa8ULL);
+    const uint64_t ra = button_new(replay, 400, 400, 200, 200);
+    {
+        const uint64_t buf = alloc(64);
+        put64(replay + 760, buf);
+        const int32_t room = 64, browsing = 0;
+        memcpy(GP(replay + 768), &room, 4), memcpy(GP(replay + 840), &browsing, 4);
+    }
+    movie_playing = 1;
+    movie_queue(replay, 1, ra, NULL);
+    movie_queue(replay, 1, 0x7777000ULL, NULL);
+    movie_queue(replay, 1, r1, NULL);
+    movie_queue(replay, 2, 0, "Item_Bogus");
+    movie_queue(replay, 2, 0, "Item_Medal_Light");
+    reset();
+    item_calls = 0;
+    frame(replay, -500, 210);   /* (over nothing of its: the mouse is not the replay's) */
+    CHECK(focus_calls == 1 && focus_asked == ra && focus_screen == replay);
+    CHECK(item_calls == 1 && !strcmp((const char *)GP(get64(replay + 760)), "Item_Medal_Light"));
+    CHECK(movie_met == 2 && movie_missed == 3);
+    CHECK(movie_focus >= 1 && movie_items == 1);   /* (the setters offer what they gave to a recording) */
+    movie_playing = 0;
     if (!fails) printf("PASS\n");
     return fails != 0;
 }
@@ -523,7 +628,7 @@ int main(void) {
 
 
 # The game's own Options screen named for the renderer (its tabs sit in it): every system's, the mouse or not. On Windows
-# the file's other half is compiled for this (HOS_OOT_MENU_NO_MOUSE), which is the half Linux gets
+# the file's other half is compiled for this (HOS_OOT_MENU_NO_MOUSE) on every system
 OPTIONS_FIXTURE = r"""
 #include "hos.h"
 #include "../gpu/vk/vk_api.h"
@@ -536,9 +641,14 @@ int64_t hos_now_ns(void) { return now_ns; }
 void hos_log(const char *fmt, ...) { (void)fmt; }
 static int told, told_id, told_value;
 void rx_option_set(int id, int value) { told++, told_id = id, told_value = value; }
+void hos_hid_tap(const char *press) { (void)press; }   /* ((Triforce, 11-22) benchmark mode's presses, both halves': off here) */
+void hos_input_clear_toggles(void) {}   /* ((Triforce) 11-24: host/nn_hid.c's, which the other half's focus hook calls) */
+int hos_oot_autoload_wants(void) { return 0; }   /* ((Triforce) the Skip title screen row: Off here) */
+int hos_oot_autoload_menu(uint64_t vt, int focused_entry) { (void)vt, (void)focused_entry; return 0; }
 void hos_oot_menu_focus(Ctx *c, uint64_t screen, uint64_t pane, uint64_t lr);
 void hos_oot_menu_tick(Ctx *c, uint64_t screen);
 int hos_oot_options_front(void);
+int hos_oot_pause_front(void);
 static int fails;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); fails++; } } while (0)
 int main(void) {
@@ -576,13 +686,16 @@ int main(void) {
     const uint64_t pause = FAKE_BASE + 0x3000, pause_vt = 0x84c0baa8ULL;
     memcpy(GP(pause), &pause_vt, 8);
     now_ns += 300000000;
+    CHECK(!hos_oot_pause_front());
     hos_oot_menu_tick(&ctx, pause);
     CHECK(told == 2);   /* (the pause menu is not the Options screen) */
+    CHECK(hos_oot_pause_front() && !hos_oot_options_front());   /* ((Triforce, 11-30) nn_hid.c compare_to_play's B on it) */
     now_ns += 16000000;
     hos_oot_menu_tick(&ctx, options);
     CHECK(told == 3 && told_value == 2);
     for (int i = 0; i < 60; i++) now_ns += 16000000, hos_oot_menu_tick(&ctx, options);
     CHECK(told == 63 && told_value == 2);
+    CHECK(!hos_oot_pause_front());   /* (its updates stopped under the Options: no B for it while they are in front) */
     now_ns += 1000000000;   /* (closed, back in play, then the title's Options) */
     hos_oot_menu_tick(&ctx, options);
     CHECK(told == 64 && told_value == 1);
@@ -606,9 +719,10 @@ class OotOptionsScreenTests(unittest.TestCase):
             shutil.copy(ROOT / "host" / "oot_menu.c", tmp / "host" / "oot_menu.c")
             shutil.copy(ROOT / "host" / "guest_bounds.h", tmp / "host" / "guest_bounds.h")   # (set_item_key's buffer check)
             (tmp / "host" / "hos_bench.h").write_text(HOS_BENCH_H, encoding="utf-8")   # ((Triforce, 11-19) benchmark mode: off here)
-            (tmp / "host" / "t.c").write_text(OPTIONS_FIXTURE, encoding="utf-8")
+            shutil.copy(ROOT / "host" / "oot_title_movie.h", tmp / "host" / "oot_title_movie.h")   # (oot_menu_screen_tick)
+            (tmp / "host" / "t.c").write_text(OPTIONS_FIXTURE + MENU_TICK, encoding="utf-8")
             binary = tmp / "t.exe"
-            other_half = ["-DHOS_OOT_MENU_NO_MOUSE"] if sys.platform == "win32" else []
+            other_half = ["-DHOS_OOT_MENU_NO_MOUSE"]
             build = subprocess.run([compiler, "-std=gnu11", "-Wall", "-O1", "-g", str(tmp / "host" / "t.c")] +
                                    ["-c", "-o", str(tmp / "t.o")], text=True, capture_output=True)
             self.assertEqual(build.returncode, 0, build.stderr)
@@ -621,6 +735,9 @@ class OotOptionsScreenTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
+# ((Triforce) host/oot_title_movie.c's, which every menu screen's update tells its class: tests/test_oot_title_movie.py has
+# what is made of it; here only taken)
+MENU_TICK = "\nvoid oot_menu_screen_tick(unsigned long long screen_class) { (void)screen_class; }\n"
 # ((Triforce, 11-19) host/hos_bench.h's two calls oot_menu.c makes, benchmark mode off: the menus as a player has them)
 HOS_BENCH_H = """#pragma once
 #include <stdint.h>
@@ -650,9 +767,13 @@ class OotMenuMouseTests(unittest.TestCase):
             shutil.copy(ROOT / "host" / "oot_menu.c", tmp / "host" / "oot_menu.c")
             shutil.copy(ROOT / "host" / "guest_bounds.h", tmp / "host" / "guest_bounds.h")   # (set_item_key's buffer check)
             (tmp / "host" / "hos_bench.h").write_text(HOS_BENCH_H, encoding="utf-8")   # ((Triforce, 11-19) benchmark mode: off here)
-            (tmp / "host" / "t.c").write_text(FIXTURE, encoding="utf-8")
+            shutil.copy(ROOT / "host" / "oot_title_movie.h", tmp / "host" / "oot_title_movie.h")   # (oot_menu_screen_tick)
+            (tmp / "host" / "keys.h").write_text(KEYS_H, encoding="utf-8")
+            shutil.copy(ROOT / "host" / "input_movie.h", tmp / "host" / "input_movie.h")   # ((Triforce) MovieMenu: a replay's choices)
+            (tmp / "host" / "t.c").write_text(FIXTURE + MENU_TICK, encoding="utf-8")
             binary = tmp / "t.exe"
             build = subprocess.run([compiler, "-std=gnu11", "-Wall", "-O1", "-g", "-D_WIN32_WINNT=0x0601",
+                                    "-include", str(tmp / "host" / "keys.h"),
                                     str(tmp / "host" / "t.c"), str(tmp / "host" / "oot_menu.c"), "-o", str(binary)],
                                    text=True, capture_output=True)
             self.assertEqual(build.returncode, 0, build.stderr)

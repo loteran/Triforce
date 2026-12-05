@@ -20,14 +20,14 @@ public sealed partial class Backend
         On("settings.lang", m => LanguageChosen((string?)m["id"]));
         On("settings.dlss", m =>
         {
-            if ((string?)m["id"] != "yes") return;
+            if ((string?)m["id"] != "yes" || !Answered(ref dlssKey, m)) return;
             new Dlss(ctx).Accept();
             Toast("NVIDIA DLSS is included from the next build.", "success");
             SendSettings();
         });
         On("settings.uninstall", m =>
         {
-            if ((string?)m["id"] != "yes") return;
+            if ((string?)m["id"] != "yes" || !Answered(ref uninstallKey, m)) return;
             Log.Write("uninstall from Settings");
             try { new Uninstaller(ctx).Run(); }
             catch (Exception e) { Log.Write("uninstall: " + e); Toast("Triforce could not be removed: " + H(e.Message), "error"); return; }
@@ -40,6 +40,7 @@ public sealed partial class Backend
         state["settings"] = SettingsRows();
         state["bench"] = BenchState();
         state["gameopts"] = GameOptsState();
+        state["texpack"] = PackState();   // ((Triforce, 11-25) the Play screen's Remastered textures row)
     }
 
     /// <summary>The list again. color: the kept color too, as at start (only when the page asks for the list, which it does each time
@@ -113,10 +114,11 @@ public sealed partial class Backend
 
     static string Capital(string s) => s.Length > 0 ? char.ToUpperInvariant(s[0]) + s.Substring(1) : s;
 
-    /// <summary>((Triforce) 11-20) The folder the game writes triforce_log.txt in: its program's (Game.FindExe: the game folder on
-    /// Windows, bin/ under it on Linux with the launcher script). Null without a built game.</summary>
+    /// <summary>((Triforce) 11-20) The folder the game writes triforce_log.txt in: the game folder itself. ((Triforce, 11-23) Not
+    /// the folder of Game.FindExe's program: on Linux that is bin/, and the game writes its log beside image.bin, a folder up
+    /// (host/hos_paths.h hos_game_path_a), so the row opened a bin/ with no log in it.) Null without a built game.</summary>
     string? GameLogFolder(string? game) =>
-        game != null && new Game(ctx).FindExe(game) is { } exe ? Path.GetDirectoryName(exe) : null;
+        game != null && new Game(ctx).FindExe(game) != null ? game : null;
 
     string VersionsLine(string? game) =>
         "launcher " + BuildInfo.Version + " · tools " + (new Tools(ctx).InstalledVersion ?? "none") + " · game " + (game != null ? Game.BuiltVersion(game) ?? "unknown" : "not built");
@@ -171,7 +173,7 @@ public sealed partial class Backend
                     return;
                 }
                 var html = string.Join("", dlss.LicenseText.Split("\n\n").Select(p => "<p>" + H(p).Replace("\n", "<br>") + "</p>"));
-                Ask("NVIDIA DLSS", html, "settings.dlss", new[] { ("no", "Cancel", false), ("yes", Dlss.AcceptLabel, true) });
+                Ask("NVIDIA DLSS", html, "settings.dlss", new[] { ("no", "Cancel", false), ("yes", Dlss.AcceptLabel, true) }, AskKey(ref dlssKey));
                 break;
             }
             case "rebuild":
@@ -205,7 +207,7 @@ public sealed partial class Backend
                 var plan = new Uninstaller(ctx).Describe();
                 string List(IEnumerable<string> l) => "<ul style=\"margin:4px 0 0 20px\">" + string.Join("", l.Select(x => "<li>" + H(Capital(x)) + "</li>")) + "</ul>";
                 Ask("Uninstall Triforce", "<p>This removes:</p>" + List(plan.Removes) + "<p>This keeps:</p>" + List(plan.Keeps), "settings.uninstall",
-                    new[] { ("no", "Keep Triforce", false), ("yes", "Uninstall", true) });
+                    new[] { ("no", "Keep Triforce", false), ("yes", "Uninstall", true) }, AskKey(ref uninstallKey));
                 break;
             }
         }

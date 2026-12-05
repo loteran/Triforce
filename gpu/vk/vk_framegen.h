@@ -24,6 +24,9 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
 VkImage framegen_made_image(uint32_t* w, uint32_t* h);
 /// After that recording's submit (value): the display thread shows its frames
 void framegen_queue(uint64_t value);
+/// ((Triforce, 11-21, the performance audit's PRESENT-18) Each present, after framegen_queue: its images let go once it has
+/// been off for 120 presents. recorded: this present recorded made frames (framegen_idle.h)
+void framegen_idle(bool recorded);
 /// (Triforce) The hold of the last picture (present_hold.h, vk_replay.cpp do_present). A frame held is not given to
 /// framegen_record: the display thread shows the held picture (image GENERAL, w x h, crop as above or null; view: for the
 /// window's passes, or null) once, after the frames it has still to show, and nothing is made from it
@@ -52,6 +55,14 @@ struct Texture;
 /// library makes no frame without it). Nothing unless the Frame generation row is at AMD FSR and AMD's library can make the
 /// frames; recorded into cmd, on whichever thread records the dispatch (vk_draw.cpp)
 void framegen_hudless_note(VkCommandBuffer cmd, Texture* out, uint32_t level);
+/// ((Triforce) 11-24) The gameplay upscale's picture (its output, at level), recorded right after the upscale wrote it, before
+/// the game draws its HUD into it: copied while the Frame generation by row has AMD FSR 3.1 make the frames, so that
+/// framegen_record can mark the HUD for it (what the game drew over the picture since) and interpolate the picture without it.
+/// Anything else (null, another format or shape) is left alone. framegen_hudless_note calls it, and vk_draw.cpp's upscale_stub
+void framegen_hud_before(VkCommandBuffer cmd, Texture* picture, uint32_t level);
+/// ((Triforce) 11-24) Who made the last set's frames (the FPS counter's Frame generation line, vk_menu.cpp perf_framegen_text)
+enum { kMakerNone = 0, kMakerOwn = 1, kMakerFsr3 = 2, kMakerAmd = 3 };
+int framegen_maker();
 /// (Triforce) The process is about to exit: nothing of frame generation calls into a vendor's library after this
 void framegen_exiting();
 /// Each present: ultrawide's menus (the Insert menu's setting to the game's side, the sides blurred or black while a menu shows)

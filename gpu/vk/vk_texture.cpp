@@ -18,23 +18,40 @@
 #include <psapi.h>
 #if defined(__linux__)
 #include <malloc.h>
+#include <dlfcn.h>   // ((Triforce) the guest memfd: upload_all_zero)
 #endif
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
-#include <vector>
+// ((Triforce, 11-25) the pack on Linux: its PNGs through stb_image (third_party, MIT/public domain; PNG alone, private to this
+// file as the ReShade presets' copy is to theirs). Windows decodes them with WIC (mods::decode_picture)
+#ifndef _WIN32
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_ONLY_PNG
+#define STBI_MAX_DIMENSIONS 16384
+#include "../../third_party/stb_image/stb_image.h"
+#endif
+#include <filesystem>#include <vector>
 
 #include "vk_texture.h"
+#include "ram_census.h"   // ((Triforce, 12-01) RX_VK_RAM_CENSUS)
 #include "vk_menu.h"
 #include "vk_draw.h"
+#include "vk_programs.h"   // ((Triforce) the programs' life log: programs_slow_upload
 #include "vk_gprof.h"
 #include "vk_dump.h"
 #include "vk_jobs.h"
@@ -45,14 +62,28 @@
 #include "video_core/textures/decoders.h"
 
 #include "host_shaders/astc_decoder_comp_spv.h"
+#include "host_shaders/astc_decoder_lds_comp_spv.h"   // ((Triforce) RX_VK_ASTC_LDS: astc_lds_on)
 #include "host_shaders/bc_encoder_comp_spv.h"
+#include "host_shaders/bc7_encoder_comp_spv.h"   // ((Triforce) RX_VK_ASTC_BC7: bc7_on)
 #include "bc_levels.h"
+#include "texture_tiles.h"   // ((Triforce) the CPU unswizzle eight rows at a time: unswizzle_upload)
 #include "astc_bc_policy.h"
 #include "astc_opaque.h"
 #include "tex_bc1.h"
 #include "touch_quick.h"
 #include "tex_warm.h"      // (Triforce: textures made and uploaded ahead in light frames, texture_warm_step)
+#include "file_whole.h"    // ((Triforce, 11-22, TEX-23) the list of what was drawn, saved whole: warm_list_save)
+#include "vk_paths.h"
+#include "cpu_count.h"   // ((Triforce, 11-22, OS-49) the threads to size by: HOS_SIM_CPU
+#include "linux_pressure.h"   // ((Triforce, 11-22) the performance audit's MEM-141: the swap hold's valves here (arenas, malloc_trim, budget)
 #include "tex_detail.h"
+#include "tex_pack.h"       // ((Triforce, 11-24) Evil HD's texture pack: pack_view)
+#include "tex_pack_bc7.h"   // ((Triforce, 11-28) the pack as BC7, prepared once: texpack)
+#include "vk_mods.h"       // (its files decoded as the Mods page's pictures are)
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#include <unordered_set>
 #include "vram_compact.h"
 #include "texture_gone.h"
 #include "keep_rendered.h"
@@ -66,8 +97,26 @@
 #include "upload_earliest.h"   // ((Triforce) a parallel replay's upload into the earliest segment still recorded)
 #include "pass_barrier.h"   // ((Triforce) the rule of the barrier a draw pass starts with)
 #include "redrawn.h"   // ((Triforce) whether a target is drawn again frame after frame: the new-texture budget's rule)
+#include "lab_ab.h"   // ((Triforce, lab) in-run A/B switches, RX_VK_LAB_AB: the texture budget's noexcess)
+#include "guest_holes.h"   // ((Triforce) the all-zero check reads the guest memfd's data only: upload_all_zero)
+#include "bc_scratch.h"   // ((Triforce, 11-21, TEX-10) the BC3 scratch's layers: a run's, not 8)
+#include "target_pool.h"   // ((Triforce, 11-21, TEX-29) the render targets' pool: its bound, its order and its tiers)
+#include "gpu_write_history.h"   // ((Triforce) RX_VK_GPU_WRITE_HISTORY=1: gpu_wrote_hist)
+#include "wrote_regions.h"   // ((Triforce, 11-21, TEX-02) the regions a GPU write ever reached: "not written" without the lock)
+#include "drawn_page_map.h"   // ((Triforce, 11-21, TEX-21) a drawn texture's page map recorded at its first draw
+#include "bakescan.h"   // ((Triforce, 11-26, C36) the bake write-back's scan: the list of the textures it can take
+#include "dead_count.h"   // ((Triforce, 11-21, THREAD-21's first step) what destroying the dead images costs a present: counted
+#include "finalized_obsolete.h"   // ((Triforce, 11-21, TEX-43) a finalized target whose storage the CPU has rewritten goes)
+#include "slot_retire.h"   // ((Triforce, 11-21, TEX-76) a depth target another size replaced at its start: let go after 16 presents)
+#include "tex_count.h"   // ((Triforce, 11-22, TEX-86) an image in the game's own BC or ASTC blocks counted by whole blocks)
+#include "evict_reason.h"   // ((Triforce, 11-22, TEX-R404) an eviction's write-back over storage another image drew into since
+#include "staging_keep.h"   // ((Triforce, 11-22, TEX-28) the idle staging arenas a load's burst keeps
+#include "page_marks.h"   // ((Triforce, 11-22, THREAD-25) the pages a GPU-written texture was ever listed in, asked without a lock: vw_note)
+#include "new_wait.h"   // ((Triforce, 11-22, OS-04) a nothrow new that must answer at once: NoWait)
+#include "commit_room.h"   // ((Triforce, 11-22, OS-05) the textures near Windows' commit limit, the page files' growth: commit_now)
 #include "host_shaders/block_linear_unswizzle_2d_comp_spv.h"
 #include "shaders/swizzle_back_comp_spv.h"
+#include "cxx_escape.h"   // ((Triforce) fork_join: a helper that cannot be started at the commit limit leaves its part to the caller)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -148,6 +197,41 @@ VkFormat storage_view_format(VkFormat f) {
     default: return f;
     }
 }
+}  // namespace
+/// (hookshot) The format of the image made for a texture of this Vulkan format (vk_format's, widened): depth as it is, decoded ASTC as
+/// RGBA8, the rest as their UNORM twin. create's choice, and the pipeline state list's (attachment_format): one rule for both. (An
+/// ASTC texture kept as BC is made so later, in create: never a target's)
+VkFormat image_format_of(VkFormat vf, bool astc_decoded) {
+    return is_depth_format(vf) ? vf : astc_decoded ? VK_FORMAT_R8G8B8A8_UNORM : linear_twin(vf);
+}
+/// (hookshot) The format a view of an image takes before its use: the view's NVN format as this device has it (widened), the image's
+/// own for depth and for a format Vulkan lacks, decoded ASTC as RGBA8. texture_view's (which then takes a BC image's own pair, for
+/// sampling only), and the pipeline state list's: one rule for both
+VkFormat view_format_of(VkFormat image, bool astc_decoded, int view_nvn) {
+    int from = 0;
+    VkFormat f = widened(vk_format(view_nvn).format, &from);
+    if (is_depth_format(image) || f == VK_FORMAT_UNDEFINED) f = image;
+    if (astc_decoded) f = (view_nvn >= 0x87 && view_nvn <= 0x94) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    return f;
+}
+/// (hookshot) That format for a use: a storage view's (force_format, or one of the class storage can be), none (UNDEFINED) for an
+/// attachment of a compressed format, which no GPU renders into
+VkFormat view_format_for(VkFormat f, ViewUse use, VkFormat force_format) {
+    if (use == ViewUse::Storage) f = force_format != VK_FORMAT_UNDEFINED ? force_format : storage_view_format(f);
+    if (use == ViewUse::Attachment && (is_astc(f) || is_bc(f))) return VK_FORMAT_UNDEFINED;
+    return f;
+}
+/// (hookshot) The format a draw renders in, on this device, into a texture of NVN format tex_nvn through a view of NVN format view_nvn
+/// (a depth target: its own). What texture_get and texture_view make of them, without the texture: the pipeline state list's
+/// targets are the game's NVN formats, and each GPU builds the pipelines its draws will ask for (vk_draw.cpp state_targets)
+VkFormat attachment_format(int tex_nvn, int view_nvn) {
+    const VkFormatInfo fi = vk_format(tex_nvn);
+    if (fi.format == VK_FORMAT_UNDEFINED) return VK_FORMAT_UNDEFINED;
+    int from = 0;
+    return view_format_for(view_format_of(image_format_of(widened(fi.format, &from), fi.astc), fi.astc, view_nvn),
+                           ViewUse::Attachment, VK_FORMAT_UNDEFINED);
+}
+namespace {
 /// The class an image format shares images by (see the top of the file)
 uint32_t format_class(VkFormat vf, int nvn_format, int bpb, bool astc_decoded) {
     if (astc_decoded) return 0x30000u | (uint32_t)(nvn_format - 0x79) % 14;
@@ -260,16 +344,36 @@ std::deque<Dead> dead;
 // shows. Only images made for a target (texture_get's !for_sampling) are pooled. The pool is bounded (RX_VK_TARGET_POOL_MB, default
 // 256; 0: none, every image destroyed as before; and none while VRAM is near what the driver allows), and an image unused in it for
 // 120 presents is destroyed, at most 16 a present ----
+// ((Triforce, 11-21, the performance audit's TEX-29) the bound by the allowance, the trim oldest first through one list in
+// the order the images came in, a short wait for shapes nothing takes again, and tiers by the VRAM in use: target_pool.h
 struct Pooled {
+    uint64_t key;   // (pool_key_of: its shape)
     VkImage image;
     VmaAllocation allocation;
     std::unordered_map<uint64_t, VkImageView> views;
     uint64_t bytes, since;
+    // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) its allocation, for pool_take_memory: read once when it comes in)
+    uint64_t alloc_bytes = 0, alloc_offset = 0;
+    uint32_t memory_type = UINT32_MAX;
+    bool dedicated = true;
+    bool classed = false;   // (an allocation of a size class: in pool_by_class)
 };
 std::mutex pool_mu;
-std::unordered_map<uint64_t, std::vector<Pooled>> target_pool;   // by pool_key_of
+std::list<Pooled> pool_age;   // (every pooled image, the one that has waited longest at the front)
+std::unordered_map<uint64_t, std::deque<std::list<Pooled>::iterator>> target_pool;   // by pool_key_of: a shape's, oldest first
+std::unordered_set<uint64_t> pool_taken;   // (the shapes taken from the pool lately, target_pool::kTakenKeys of them)
+std::deque<uint64_t> pool_taken_order;
 uint64_t pool_bytes, pool_n, st_pool_reused, st_pool_made, st_pool_destroyed;
 bool pool_pressed;   // (VRAM near what the driver allows: texture_frame's budget)
+int pool_tier;       // ((Triforce, 11-21, TEX-29) 0, 1 above 90% of the allowance, 2 above 97%: target_pool::tier)
+// ((Triforce, RX_VK_TARGET_REUSE_MEMORY) the pooled allocations of a size class, by memory type and class
+// (target_pool::class_key), oldest first: pool_take_memory's look-up before its scan. The keys whose image pool_take_memory gave
+// to another shape, and when: a miss of one of them is counted (st_pool_stolen), what the wait target_pool::kSizeTakeIdle is
+// meant to keep at 0; forgotten when an image of the shape comes back or is taken, or after the short wait (pool_trim). And why
+// the misses pool_take_memory did not answer were not: target_pool::Miss)
+std::unordered_map<uint64_t, std::deque<std::list<Pooled>::iterator>> pool_by_class;
+std::unordered_map<uint64_t, uint64_t> pool_taken_by_size;
+uint64_t st_pool_resized, st_pool_stolen, st_pool_small_gap_pct, st_pool_miss[(int)target_pool::Miss::count];
 bool compact_on() {   // (hookshot, RX_VK_COMPACT=1: the textures in a pool of their own, compacted: compact_step)
     // (Triforce) on by default on NVIDIA cards (RX_VK_COMPACT=0: off; =1: on, any card). Measured there: an RTX 4070 SUPER
     // played with it since 2026-11-10 (a 584,000-present session, 132 compactions, no fault; 85 -> 80.6 fps after a six-area
@@ -289,7 +393,16 @@ bool compact_on() {   // (hookshot, RX_VK_COMPACT=1: the textures in a pool of t
     return v;
 }
 uint64_t pool_cap() {
-    static const uint64_t mb = getenv("RX_VK_TARGET_POOL_MB") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_TARGET_POOL_MB"))) : 256;
+    // ((Triforce, 11-21, TEX-29) with no switch, a twelfth of what the driver allows, 256 to 768 MB: target_pool.h)
+    static const uint64_t mb = [] {
+        if (const char* e = getenv("RX_VK_TARGET_POOL_MB")) return (uint64_t)std::max(0, atoi(e));
+        uint64_t used = 0, allowed = 0;
+        const bool known = vram_usage(&used, &allowed) && allowed;
+        const uint64_t v = target_pool::default_mb(known ? allowed : 0);
+        logf("vk: the render targets' pool holds up to %llu MB (a twelfth of the %llu MB allowed, 256 to 768; "
+             "RX_VK_TARGET_POOL_MB=<MB>, 0: no pool)", (unsigned long long)v, (unsigned long long)(known ? allowed >> 20 : 0));
+        return v;
+    }();
     return mb << 20;
 }
 uint64_t pool_key_of(const VkImageCreateInfo& ci) {
@@ -300,15 +413,36 @@ uint64_t pool_key_of(const VkImageCreateInfo& ci) {
     k = mix(k, (uint64_t)ci.usage << 8 | (uint64_t)ci.tiling);
     return k | 1;   // (0: not pooled)
 }
+/// ((Triforce, RX_VK_TARGET_REUSE_MEMORY) an image leaving the pool leaves the class index)
+void pool_unindex(std::list<Pooled>::iterator it) {
+    if (!it->classed) return;
+    auto c = pool_by_class.find(target_pool::class_key(it->memory_type, it->alloc_bytes));
+    if (c == pool_by_class.end()) return;
+    if (auto at = std::find(c->second.begin(), c->second.end(), it); at != c->second.end()) c->second.erase(at);
+    if (c->second.empty()) pool_by_class.erase(c);
+}
 bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::unordered_map<uint64_t, VkImageView>& views) {
     std::lock_guard lk(pool_mu);
     auto it = target_pool.find(key);
-    if (it == target_pool.end() || it->second.empty()) return false;
-    Pooled& p = it->second.back();
+    if (it == target_pool.end() || it->second.empty()) {
+        // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) a miss of a shape whose image pool_take_memory gave away)
+        if (auto t = pool_taken_by_size.find(key); t != pool_taken_by_size.end()) st_pool_stolen++, pool_taken_by_size.erase(t);
+        return false;
+    }
+    const std::list<Pooled>::iterator at = it->second.back();   // (the newest of the shape)
+    pool_unindex(at);
+    pool_taken_by_size.erase(key);
+    Pooled& p = *at;
     image = p.image, allocation = p.allocation, views = std::move(p.views);
     pool_bytes -= std::min(pool_bytes, p.bytes), pool_n--;
+    pool_age.erase(at);
     it->second.pop_back();
     if (it->second.empty()) target_pool.erase(it);
+    // ((Triforce, 11-21, TEX-29) a shape that is taken again: its images wait the long time, target_pool::idle_out)
+    if (pool_taken.insert(key).second) {
+        pool_taken_order.push_back(key);
+        if (pool_taken_order.size() > target_pool::kTakenKeys) pool_taken.erase(pool_taken_order.front()), pool_taken_order.pop_front();
+    }
     st_pool_reused++;
     return true;
 }
@@ -319,10 +453,96 @@ void pool_destroy(Pooled& p) {
     st_pool_destroyed++;
 }
 /// (texture_frame) a dead render target's image the GPU is done with, into the pool
+int reuse_memory_level();
 void pool_put(Dead& d) {
+    // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) its allocation, for pool_take_memory: only while the take is on)
+    struct { uint64_t bytes = 0, offset = 0; uint32_t memory_type = UINT32_MAX; bool dedicated = true; } fit;
+    if (reuse_memory_level() >= 1) allocation_fit_info(d.allocation, &fit.bytes, &fit.offset, &fit.memory_type, &fit.dedicated);
     std::lock_guard lk(pool_mu);
-    target_pool[d.pool_key].push_back(Pooled{d.image, d.allocation, std::move(d.view_map), d.bytes, frame_no});
+    pool_age.push_back(Pooled{d.pool_key, d.image, d.allocation, std::move(d.view_map), d.bytes, frame_no, fit.bytes, fit.offset,
+                              fit.memory_type, fit.dedicated});
+    target_pool[d.pool_key].push_back(std::prev(pool_age.end()));
     pool_bytes += d.bytes, pool_n++;
+    if (reuse_memory_level() >= 1) {
+        const auto node = std::prev(pool_age.end());
+        pool_taken_by_size.erase(d.pool_key);   // (an image of its shape is back: a later miss is the wait's, not a take's)
+        if (!fit.dedicated && fit.bytes == target_pool::class_bytes(fit.bytes, target_block_bytes())) {
+            node->classed = true;
+            pool_by_class[target_pool::class_key(fit.memory_type, fit.bytes)].push_back(node);
+        }
+    }
+}
+// ((Triforce) RX_VK_TARGET_REUSE_MEMORY: 0 off (unset: off, as before), 1 a pooled image's memory taken by size, 2 also the
+// size classes: target_pool.h)
+int reuse_memory_level() {
+    static const int v = [] {
+        const int l = target_pool::reuse_level(getenv("RX_VK_TARGET_REUSE_MEMORY"));
+        if (l) logf("vk: a render target that misses the pool takes a pooled image's memory it fits in%s (RX_VK_TARGET_REUSE_MEMORY=%d)",
+                    l >= 2 ? ", and the pooled kind is made on size classes" : "", l);
+        return l;
+    }();
+    return v;
+}
+/// ((Triforce, RX_VK_TARGET_REUSE_MEMORY) create, after pool_take missed: a render target's new image on the memory of a pooled
+/// one it fits in (target_pool::fits), the oldest of its size class or else the smallest that fits, of those that waited a
+/// present (target_pool::takeable_by_size). Only the pool's images: the dead queue's may still be in the GPU's work, and the
+/// pool takes only what the GPU is done with. The new image is bound first; then the pooled image and its views are destroyed,
+/// as pool_destroy does but for its allocation, which becomes the new image's: create counts it at the allocation's size (x.pad),
+/// and it goes back to the pool, or is freed, with it. The new image starts UNDEFINED and is cleared as a new one is
+bool pool_take_memory(ImageNeed& need, VkImage& image, VmaAllocation& allocation) {
+    using target_pool::Miss;
+    if (reuse_memory_level() < 1) return false;
+    std::lock_guard lk(pool_mu);
+    if (pool_age.empty()) return st_pool_miss[(int)Miss::empty]++, false;
+    const VkMemoryRequirements* asked = need.get();
+    if (!asked) return st_pool_miss[(int)Miss::requirements]++, false;   // (also when it must have memory of its own)
+    const VkMemoryRequirements& mr = *asked;
+    if (mr.size > target_block_bytes()) return st_pool_miss[(int)Miss::over_block]++, false;
+    const uint32_t types = mr.memoryTypeBits & device_local_types();   // (in VRAM: not one a full VRAM put in system memory)
+    auto best = pool_age.end();
+    if (const uint64_t cls = target_pool::class_bytes(mr.size, target_block_bytes()))   // (first the oldest of its class: one look-up)
+        for (uint32_t t = 0; t < 32 && best == pool_age.end(); t++) {
+            if (!(types >> t & 1)) continue;
+            auto c = pool_by_class.find(target_pool::class_key(t, cls));
+            if (c == pool_by_class.end() || c->second.empty()) continue;
+            const auto it = c->second.front();
+            if (target_pool::takeable_by_size(frame_no, it->since, target_pool::kSizeTakeIdle) &&
+                target_pool::fits(it->alloc_bytes, it->alloc_offset, it->memory_type, it->dedicated, mr.size, mr.alignment, types))
+                best = it;
+        }
+    const bool from_class = best != pool_age.end();
+    target_pool::Tally seen;
+    for (auto it = pool_age.begin(); !from_class && it != pool_age.end(); ++it) {
+        const bool takeable = target_pool::takeable_by_size(frame_no, it->since, target_pool::kSizeTakeIdle);
+        const target_pool::Fit f = takeable ? target_pool::verdict(it->alloc_bytes, it->alloc_offset, it->memory_type, it->dedicated,
+                                                                   mr.size, mr.alignment, types)
+                                            : target_pool::Fit::fits;
+        target_pool::add(seen, takeable, f, it->alloc_bytes);
+        if (takeable && f == target_pool::Fit::fits && (best == pool_age.end() || it->alloc_bytes < best->alloc_bytes)) best = it;
+    }
+    if (best == pool_age.end()) {
+        const Miss why = target_pool::miss_reason(seen);
+        st_pool_miss[(int)why]++;
+        if (why == Miss::too_small) st_pool_small_gap_pct += (mr.size - seen.largest_small) * 100 / mr.size;
+        return false;
+    }
+    VkImage made = VK_NULL_HANDLE;
+    if (!create_aliasing_image(*need.ci, best->allocation, made)) return st_pool_miss[(int)Miss::not_bound]++, false;
+    for (auto& kv : best->views)
+        if (kv.second) vkDestroyImageView(dev.device, kv.second, nullptr);
+    vkDestroyImage(dev.device, best->image, nullptr);
+    if (auto of = target_pool.find(best->key); of != target_pool.end()) {
+        auto& q = of->second;
+        if (auto at = std::find(q.begin(), q.end(), best); at != q.end()) q.erase(at);
+        if (q.empty()) target_pool.erase(of);
+    }
+    image = made, allocation = best->allocation;
+    pool_taken_by_size[best->key] = frame_no;
+    pool_unindex(best);
+    pool_bytes -= std::min(pool_bytes, best->bytes), pool_n--;
+    pool_age.erase(best);
+    st_pool_resized++;
+    return true;
 }
 /// (texture_frame, each present) the pool over its bound, or all of it while VRAM is short, and what waits in it unused for 120
 /// presents: destroyed, at most 16 a present (64 while VRAM is short). Returns how many
@@ -330,25 +550,199 @@ size_t pool_trim() {
     std::lock_guard lk(pool_mu);
     // (Triforce, 11-11: with a floor of blocks kept (target_floor_kept) the pool is not emptied while VRAM is short: what it gave
     // back went into blocks the floor keeps, the driver's count did not move, and every target of the next frames was made new)
-    const bool give_back = pool_pressed && !target_floor_kept();
-    const uint64_t cap = give_back ? 0 : pool_cap();
-    const size_t most = give_back ? 64 : 16;
+    // ((Triforce, 11-21, the performance audit's TEX-29) the bound under the tier, the oldest first whatever its shape, and
+    // the wait by whether the shape is ever taken again: target_pool.h. RX_VK_POOL_IDLE=<presents> (8);
+    // RX_VK_TARGET_POOL_TRIM=0: no tiers, the pool emptied above 90%, as before)
+    static const bool tiers = !(getenv("RX_VK_TARGET_POOL_TRIM") && atoi(getenv("RX_VK_TARGET_POOL_TRIM")) == 0);
+    // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) 64 on an integrated GPU while the take by size is on: target_pool::idle_presents)
+    static const uint64_t idle = target_pool::idle_presents(getenv("RX_VK_POOL_IDLE"), reuse_memory_level(),
+                                                            dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    const bool floor_kept = target_floor_kept();
+    const uint64_t cap = target_pool::cap_for(pool_cap(), pool_tier, tiers, floor_kept);
+    const size_t most = target_pool::trim_most(pool_tier, floor_kept);
     size_t n = 0;
-    for (auto it = target_pool.begin(); it != target_pool.end() && n < most;) {
-        auto& v = it->second;
-        for (size_t i = 0; i < v.size() && n < most;) {   // (the oldest of a shape first: the front)
-            if (pool_bytes <= cap && frame_no - v[i].since <= 120) {
-                ++i;
-                continue;
-            }
-            pool_destroy(v[i]);
-            pool_bytes -= std::min(pool_bytes, v[i].bytes), pool_n--, n++;
-            v.erase(v.begin() + (ptrdiff_t)i);
+    for (auto it = pool_age.begin(); it != pool_age.end() && n < most;) {
+        if (pool_bytes <= cap && !target_pool::idle_out(frame_no, it->since, idle, pool_taken.count(it->key) != 0)) {
+            if (frame_no - it->since <= idle) break;   // (in age order: none after it has waited longer)
+            ++it;                                      // (a shape taken before: its long wait, the ones behind it looked at)
+            continue;
         }
-        it = v.empty() ? target_pool.erase(it) : std::next(it);
+        auto of = target_pool.find(it->key);
+        if (of != target_pool.end()) {   // (the oldest of the list is the oldest of its shape: that shape's front)
+            auto& v = of->second;
+            const auto mine = std::find(v.begin(), v.end(), it);
+            if (mine != v.end()) v.erase(mine);
+            if (v.empty()) target_pool.erase(of);
+        }
+        pool_unindex(it);   // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) and out of the size classes' index)
+        pool_destroy(*it);
+        pool_bytes -= std::min(pool_bytes, it->bytes), pool_n--, n++;
+        it = pool_age.erase(it);
     }
+    for (auto t = pool_taken_by_size.begin(); t != pool_taken_by_size.end();)   // (RX_VK_TARGET_REUSE_MEMORY's count)
+        t = frame_no - t->second > idle ? pool_taken_by_size.erase(t) : std::next(t);
     return n;
 }
+
+// ---- (Triforce) an upload command buffer that goes on in pieces ----
+// An ASTC texture is decoded on the GPU in its recording's upload command buffer (upload_astc_gpu), and the two terrain arrays of
+// Kokiri Forest (1365 x 1365 x 90) are some 2,000 dispatches and 223 million texels each: whole in one queue submission wherever
+// the hold of the last picture leaves nothing for later (layer_split.h spreads them over frames only while it does: not at the
+// hold's bound, in the rest after it or with the hold off). An integrated GPU is at that for seconds, a driver is not interrupted
+// inside one submission, and Windows resets a GPU that does not answer for 2 s (VK_ERROR_DEVICE_LOST). So past
+// RX_VK_ASTC_CHUNK_MPX million decoded texels (16; 0: never) the upload command buffer goes on in another command buffer, a
+// piece, and its submit sends each as a submission of its own, in order (vk_replay.cpp submit_alone_locked). Nothing waits and
+// nothing moves: the queue runs what it ran as one command buffer, in the same order. It holds for every command buffer uploads
+// go into, a recording's, a parallel replay's segment's and a segment's init one (InitRedirect, UploadRedirect, below), which is
+// why the piece is found from the command buffer and kept by no thread: up_cmd and a SegInit's cmd stay the first one (the
+// base), and upload_cmd() answers the last piece. Whoever records into a base (its thread; an init's lock holder) is the only
+// one who asks for its pieces or makes one.
+struct UpChain {
+    std::vector<UploadPiece> pieces;   // (begun, in order; ended when the submit takes them: texture_upload_pieces)
+    uint64_t texels = 0;               // (the ASTC texels decoded in its last piece, in the base while it has none)
+};
+std::mutex up_chain_mu;
+std::unordered_map<VkCommandBuffer, UpChain> up_chains;               // (by base; up_chain_mu)
+std::unordered_map<VkCommandBuffer, VkCommandBuffer> up_piece_base;   // (a piece's base; up_chain_mu)
+std::vector<UploadPiece> up_piece_spare;                              // (done on the GPU, or never sent; up_chain_mu)
+std::atomic<int> up_chains_any{0};    // (up_chains' entries: nothing takes the lock while there is none)
+std::atomic<int> up_pieces_live{0};   // (the pieces in them: upload_cmd() looks for one only then)
+std::atomic<int64_t> st_up_pieces{0};
+/// Decoded texels a command buffer of ASTC uploads may hold before it goes on in a piece (RX_VK_ASTC_CHUNK_MPX, millions of
+/// texels; 16 unless set, 0: no pieces, as before)
+uint64_t astc_chunk_texels() {
+    static const uint64_t v = []() -> uint64_t {
+        constexpr uint64_t kDefault = 16ull * 1000000ull;
+        const char* e = getenv("RX_VK_ASTC_CHUNK_MPX");
+        if (!e || !*e) return kDefault;
+        char* end = nullptr;
+        const long long mpx = std::strtoll(e, &end, 10);
+        if (end == e || *end || mpx < 0) return kDefault;
+        if (mpx == 0) logf("vk: RX_VK_ASTC_CHUNK_MPX=0: a recording's ASTC uploads in one submission, however many");
+        return (uint64_t)std::min<long long>(mpx, 1000000) * 1000000ull;
+    }();
+    return v;
+}
+/// (up_chain_mu held) cmd's base: itself unless it is a piece
+VkCommandBuffer up_base_locked(VkCommandBuffer cmd) {
+    const auto it = up_piece_base.find(cmd);
+    return it != up_piece_base.end() ? it->second : cmd;
+}
+/// The command buffer `cmd` (a base, or one of its pieces) goes on in now: its last piece, or itself
+VkCommandBuffer up_piece_last(VkCommandBuffer cmd) {
+    if (!up_pieces_live.load(std::memory_order_acquire)) return cmd;
+    std::lock_guard lk(up_chain_mu);
+    const auto it = up_chains.find(up_base_locked(cmd));
+    return it != up_chains.end() && !it->second.pieces.empty() ? it->second.pieces.back().cmd : cmd;
+}
+/// A command buffer begun again with a chain still kept (its recording never reached a submit): its pieces were never sent
+void up_chain_drop(VkCommandBuffer base) {
+    if (!up_chains_any.load(std::memory_order_acquire)) return;
+    std::lock_guard lk(up_chain_mu);
+    const auto it = up_chains.find(base);
+    if (it == up_chains.end()) return;
+    for (const UploadPiece& p : it->second.pieces) up_piece_base.erase(p.cmd), up_piece_spare.push_back(p);
+    up_pieces_live.fetch_sub((int)it->second.pieces.size(), std::memory_order_release);
+    up_chains.erase(it);
+    up_chains_any.fetch_sub(1, std::memory_order_release);
+}
+/// The ASTC texels decoded so far in the command buffer `cmd` is (a base without pieces, or a last piece), and that count kept
+uint64_t up_texels_get(VkCommandBuffer cmd) {
+    if (!up_chains_any.load(std::memory_order_acquire)) return 0;
+    std::lock_guard lk(up_chain_mu);
+    const auto it = up_chains.find(up_base_locked(cmd));
+    return it != up_chains.end() ? it->second.texels : 0;
+}
+void up_texels_put(VkCommandBuffer cmd, uint64_t n) {
+    std::lock_guard lk(up_chain_mu);
+    const auto [it, made] = up_chains.try_emplace(up_base_locked(cmd));
+    if (made) up_chains_any.fetch_add(1, std::memory_order_release);
+    it->second.texels = n;
+}
+/// The upload command buffer `cur` (what upload_cmd() answered) goes on in a new piece: begun, a full barrier its first command,
+/// and what upload_cmd() answers from here on. `cur` again when none could be made: the upload goes on where it was, as before
+VkCommandBuffer upload_piece_next(VkCommandBuffer cur) {
+    UploadPiece p;
+    {
+        std::lock_guard lk(up_chain_mu);
+        if (!up_piece_spare.empty()) p = up_piece_spare.back(), up_piece_spare.pop_back();
+    }
+    if (p.cmd && vkResetCommandPool(dev.device, p.pool, 0) != VK_SUCCESS) {
+        vkDestroyCommandPool(dev.device, p.pool, nullptr);   // (its command buffer with it)
+        p = UploadPiece{};
+    }
+    if (!p.cmd) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = dev.queue_family;
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        if (vkCreateCommandPool(dev.device, &pi, nullptr, &p.pool) != VK_SUCCESS) return cur;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = p.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(dev.device, &ai, &p.cmd) != VK_SUCCESS) {
+            vkDestroyCommandPool(dev.device, p.pool, nullptr);
+            return cur;
+        }
+    }
+    p.ended = false;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(p.cmd, &bi) != VK_SUCCESS) {
+        std::lock_guard lk(up_chain_mu);
+        up_piece_spare.push_back(p);   // (reset again when it is taken)
+        return cur;
+    }
+    {
+        std::lock_guard lk(up_chain_mu);
+        const VkCommandBuffer base = up_base_locked(cur);
+        const auto [it, made] = up_chains.try_emplace(base);
+        if (made) up_chains_any.fetch_add(1, std::memory_order_release);
+        it->second.pieces.push_back(p), it->second.texels = 0;
+        up_piece_base[p.cmd] = base;
+        up_pieces_live.fetch_add(1, std::memory_order_release);
+    }
+    const int64_t made = st_up_pieces.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (made == 1 || made % 256 == 0)
+        logf("vk: a recording's ASTC uploads go on in another submission each %llu million decoded texels: %lld such pieces so far "
+             "(RX_VK_ASTC_CHUNK_MPX=<millions>, 0: one submission however long, as before)",
+             (unsigned long long)(astc_chunk_texels() / 1000000ull), (long long)made);
+    full_barrier(p.cmd, "barrier (an upload command buffer's next piece)");
+    return p.cmd;
+}
+/// upload_astc_gpu's count of the texels the command buffer it records into decodes, kept with that command buffer from one
+/// upload to the next (several threads take turns at a segment's init one)
+struct AstcChunk {
+    const uint64_t per = astc_chunk_texels();
+    VkCommandBuffer at;
+    uint64_t n = 0;
+    explicit AstcChunk(VkCommandBuffer cmd) : at(cmd) {
+        if (per) n = up_texels_get(cmd);
+    }
+    ~AstcChunk() {
+        if (per) up_texels_put(at, n);
+    }
+    AstcChunk(const AstcChunk&) = delete;
+    AstcChunk& operator=(const AstcChunk&) = delete;
+    /// Before a dispatch that decodes `texels`: the command buffer it goes into, a new piece when this one is full. (A dispatch
+    /// counts 64 K texels at least: a small level's run has its barriers and its encode too, and hundreds of them are no short
+    /// submission either)
+    /// ((Triforce, RX_VK_BC_LEVELS) Whether before(texels) may begin the next piece: a group of levels is finished first
+    bool cuts(uint64_t texels) const {
+        const uint64_t step = std::max<uint64_t>(texels, 65536);
+        return per && n && (step > per || n > per - step);
+    }
+    VkCommandBuffer before(uint64_t texels) {
+        if (!per) return at;
+        const uint64_t step = std::max<uint64_t>(texels, 65536);
+        if (n && (step > per || n > per - step)) {
+            const VkCommandBuffer next = upload_piece_next(at);
+            if (next != at) at = next, n = 0;
+        }
+        n += step;
+        return at;
+    }
+};
 
 // ---- the recording's upload command buffer ----
 thread_local VkCommandBuffer up_cmd = VK_NULL_HANDLE;   // (each recording thread's: a parallel replay's segments
@@ -364,7 +758,7 @@ VkCommandBuffer upload_cmd() {
         full_barrier(up_cmd);   // (after the work submitted before: it may still read what is replaced)
         checkpoint_mark(up_cmd, rec_value, 'v');   // ((Triforce) RX_VK_CHECKPOINTS: the recording's uploads begun, checkpoint_kinds.h)
     }
-    return up_cmd;
+    return up_piece_last(up_cmd);   // ((Triforce) the piece it goes on in, where its ASTC uploads were cut: upload_piece_next)
 }
 
 // ---- (parallel replay) a new image's first layout change, in queue order ----
@@ -484,6 +878,9 @@ struct Arena {
 };
 std::vector<Arena> arenas;
 constexpr uint64_t kArena = 64ull << 20;
+// ((Triforce, 11-22, the performance audit's TEX-28, after Source A's) the arenas made so far and what making them took, for
+// the memory line: staging_keep.h's rule is for the ones a load frees and makes again)
+std::atomic<int64_t> st_arena_makes{0}, st_arena_make_ns{0};
 
 struct Staging {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -495,6 +892,16 @@ uint64_t completed_value = 0;
 // (GPU writes into guest memory by buffers: GPU address -> (end, the submission that wrote it last))
 std::map<uint64_t, std::pair<uint64_t, uint64_t>> gpu_wrote;
 std::mutex gpu_wrote_mu;
+// ((Triforce) RX_VK_GPU_WRITE_HISTORY=1, off unless set: the same writes by their exact ranges instead (gpu_write_history.h),
+// gpu_wrote_mu held. The map above lets a later write that is not done yet take the place of an earlier finished one over the
+// same range, and the texture waits for the later one before it is uploaded again; and for a texture the GPU drew, a write
+// ordered before its draw, finished after, sent it up again from memory that never had the drawn texels. With the switch, a
+// drawn texture is uploaded again only for a write ordered after its last draw)
+GpuWriteHistory gpu_wrote_hist;
+bool gpu_write_history_on() {
+    static const bool on = getenv("RX_VK_GPU_WRITE_HISTORY") && atoi(getenv("RX_VK_GPU_WRITE_HISTORY")) != 0;
+    return on;
+}
 }  // namespace
 bool gpu_wrote_into(Texture& tex);
 namespace {
@@ -548,7 +955,10 @@ Staging staging(uint64_t n, uint64_t align = 256) {
         // out, and a scene change made several right after the idle ones were freed)
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_make).count();
         static int slow_logged;
-        if (ms > 5 && slow_logged++ < 24) logf("vk: a staging arena of %llu MB took %.1f ms to make", (unsigned long long)(a.size >> 20), ms);
+        if (ms > 5 && slow_logged++ < 24)
+            logf_at(log_debug, "vk: a staging arena of %llu MB took %.1f ms to make", (unsigned long long)(a.size >> 20), ms);
+        st_arena_makes.fetch_add(1, std::memory_order_relaxed);   // ((Triforce, 11-22, TEX-28) every arena made, and its time)
+        st_arena_make_ns.fetch_add((int64_t)(ms * 1e6), std::memory_order_relaxed);
     }
     a.mapped = (uint8_t*)m;
     a.value = rec_value, a.used = n;
@@ -563,7 +973,38 @@ Staging staging(uint64_t n, uint64_t align = 256) {
 // ---- the GPU ASTC decoder (Eden's) ----
 struct AstcPush {
     uint32_t block_dims[2], layer_stride, block_size, x_shift, block_height, block_height_mask, native_tiling;
+    uint32_t blocks_x, blocks_y;   // ((Triforce) the level's blocks: the LDS decoder leaves the invocations past them (astc_lds_on))
 };
+// ((Triforce) RX_VK_ASTC_LDS=1, off unless set: the GPU ASTC decoder with its per-texel arrays in workgroup memory, its
+// block-invariant work out of the texel loop and a binary search of the colour range (host_shaders/astc_decoder_lds.comp).
+// The old one spilled its private arrays to scratch memory on GPUs without ASTC (AMD's compiler among them): measured
+// elsewhere on a Radeon 860M, the 1365x1365x90 terrain arrays 5.3 times as fast (2.3 s to 0.43 s), the save load's longest
+// frame 4.2 times shorter, its output the same texels on 1.7 million compared. It also starts its colour bits at zero where
+// the old one read an unset register past the last colour value. Read once, at the decoder's making
+bool astc_lds_on() {
+    static const bool on = getenv("RX_VK_ASTC_LDS") && atoi(getenv("RX_VK_ASTC_LDS")) != 0;
+    return on;
+}
+// ((Triforce) RX_VK_TEX_PIPES_AHEAD, on by default; =0: as before) The texture converters' compute pipelines (the ASTC decoder,
+// the BC encoder, the unswizzle and the swizzle back) made through the pipeline cache kept across runs, not without one, and
+// all four before the game (texture_pipelines_warm): each was compiled inside the first upload that needed it, and with an
+// empty driver cache (a first start, a new driver) that upload waited for the compile, a 100-320 ms frame
+bool tex_pipes_ahead() {
+    static const bool v = [] {
+        const char* e = getenv("RX_VK_TEX_PIPES_AHEAD");
+        return !e || atoi(e) != 0;
+    }();
+    return v;
+}
+/// One converter's pipeline: through the shared cache, then without a cache if that fails (RX_VK_TEX_PIPES_AHEAD=0: without)
+VkResult texture_compute_pipeline(const VkComputePipelineCreateInfo& ci, VkPipeline* out) {
+    if (tex_pipes_ahead()) {
+        const VkResult r = shared_cache_compute(&ci, out);
+        if (r == VK_SUCCESS) return r;
+        *out = VK_NULL_HANDLE;
+    }
+    return vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, out);
+}
 VkDescriptorSetLayout astc_set = VK_NULL_HANDLE;
 VkPipelineLayout astc_layout = VK_NULL_HANDLE;
 VkPipeline astc_pipe = VK_NULL_HANDLE;
@@ -588,8 +1029,8 @@ bool astc_ready() {
     pi.pPushConstantRanges = &pr;
     if (vkCreatePipelineLayout(dev.device, &pi, nullptr, &astc_layout) != VK_SUCCESS) return false;
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = sizeof ASTC_DECODER_COMP_SPV;
-    mi.pCode = ASTC_DECODER_COMP_SPV;
+    mi.codeSize = astc_lds_on() ? sizeof ASTC_DECODER_LDS_COMP_SPV : sizeof ASTC_DECODER_COMP_SPV;
+    mi.pCode = astc_lds_on() ? ASTC_DECODER_LDS_COMP_SPV : ASTC_DECODER_COMP_SPV;
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(dev.device, &mi, nullptr, &m) != VK_SUCCESS) return false;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -598,17 +1039,18 @@ bool astc_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = astc_layout;
-    const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &astc_pipe);
+    const VkResult r = texture_compute_pipeline(ci, &astc_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
     state = 1;
-    logf("vk: ASTC is decoded on the GPU (Eden's decoder, Switch 2 tiling)");
+    logf("vk: ASTC is decoded on the GPU (Eden's decoder, Switch 2 tiling%s)", astc_lds_on() ? "; its arrays in workgroup memory, RX_VK_ASTC_LDS" : "");
     return true;
 }
 
 VkImageView make_view(Texture* tex, VkImageViewType type, VkFormat f, VkImageAspectFlags aspect, uint32_t level0,
                       uint32_t nlevels, uint32_t layer0, uint32_t nlayers, const VkComponentMapping& cm,
-                      VkImageUsageFlags usage) {
+                      VkImageUsageFlags usage, VkResult* result = nullptr) {
+    if (result) *result = VK_ERROR_FORMAT_NOT_SUPPORTED;   // ((Triforce) what no later try changes, unless the driver answers below)
     if (!usage || (usage & tex->usage) != usage) return VK_NULL_HANDLE;
     // (block-texel views of a compressed image: one level; several layers where the driver takes them)
     const bool block_view = is_bc(tex->format) && !is_bc(f);
@@ -623,13 +1065,71 @@ VkImageView make_view(Texture* tex, VkImageViewType type, VkFormat f, VkImageAsp
     vi.components = cm;
     vi.subresourceRange = {aspect, level0, nlevels, layer0, nlayers};
     VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(dev.device, &vi, nullptr, &v) == VK_SUCCESS) return v;
+    const VkResult first = vkCreateImageView(dev.device, &vi, nullptr, &v);
+    if (result) *result = first;
+    if (first == VK_SUCCESS) return v;
     if (!block_view || nlayers == 1) return VK_NULL_HANDLE;
     // (Vulkan 1.1 says a block-texel view is of a single layer; some drivers hold to it)
     vi.subresourceRange.layerCount = 1;
     if (vi.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    if (vkCreateImageView(dev.device, &vi, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    const VkResult last = vkCreateImageView(dev.device, &vi, nullptr, &v);
+    if (result) *result = last == VK_SUCCESS || (first != VK_ERROR_OUT_OF_HOST_MEMORY && first != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                              ? last : first;
+    if (last != VK_SUCCESS) return VK_NULL_HANDLE;
     return v;
+}
+
+/// ((Triforce) How the slices of a 3D image of the game's BC blocks are drawn into (OoT's noise pass: two 64^3 BC4 volumes
+/// through raw RGBA16UI views, a texel a block, 128 draws while an area loads; and a clear of one):
+///   1  through raw views of the image itself, which takes the colour attachment usage (create): every card but those below;
+///   2  through an uncompressed image of its own for each level drawn into (Texture::block_attachments, texture_attachment),
+///      loaded from the BC image before a pass and stored back after it;
+///   0  not at all: the pass is left out, the volumes stay zero and trees are bare at mid distance.
+/// NVIDIA's Pascal and older (device IDs below 0x1e00: GTX 10 series, GTX 900) take the usage and the per-slice views, then
+/// lose the device on the first draw or even a clear into one (a GTX 1080 and a GTX 1070, driver 581.80, at the area load
+/// after the opening cutscene and at every save load): 2 there, where it was 0. ((Triforce, 11-25) And AMD's Windows driver for
+/// RDNA 1 and 2 (vk_vendor.h amd_older_compiler): its raw views draw wrong values into the volumes, and the effects that read
+/// them showed bright rainbow lights on the walls (an RX 6900 XT, driver 26.11.2, Goron City; the player's own
+/// RX_VK_BC3D_TARGET=2 fixed it). RX_VK_BC3D_TARGET=0, 1 or 2: that way
+int bc3d_way() {
+    static const int way = [] {
+        const char* e = getenv("RX_VK_BC3D_TARGET");
+        const bool old_nvidia = dev.props.vendorID == 0x10de && dev.props.deviceID < 0x1e00;
+        const bool amd_older = dev.amd_older_compiler;
+        const int v = e && *e ? std::clamp(atoi(e), 0, 2) : old_nvidia || amd_older ? 2 : 1;
+        if (v != 1)
+            logf("vk: 3D BC images are drawn into %s (%s; NVIDIA before Turing loses the device on raw views of them, AMD's driver "
+                 "for RDNA 1 and 2 draws wrong values through them; RX_VK_BC3D_TARGET=1: raw views, 2: block attachments, 0: not at all)",
+                 v ? "through uncompressed block attachments of their own" : "not at all: the noise pass is left out",
+                 e && *e ? "RX_VK_BC3D_TARGET" : old_nvidia ? "NVIDIA device id below 0x1e00" : "AMD's driver for RDNA 1 and 2");
+        return v;
+    }();
+    return way;
+}
+
+/// ((Triforce) A texture's view by its key, made by `make` when it has none. A view the driver refused for want of memory is
+/// not kept as "none" for the texture's life (its draws then sampled nothing, or its upload was left out, until the texture
+/// went): it is asked for again, at most one failing try a texture and present. Any other refusal is kept, as before
+template <class Make>
+VkImageView cached_image_view(Texture* tex, uint64_t key, Make&& make) {
+    if (auto it = tex->views.find(key); it != tex->views.end()) return it->second;
+    if (tex->view_failed_frame == frame_no) return VK_NULL_HANDLE;
+    VkResult result = VK_SUCCESS;
+    const VkImageView view = make(&result);
+    if (!view && (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)) {
+        tex->view_failed_frame = frame_no;
+        return VK_NULL_HANDLE;
+    }
+    try {
+        auto [it, inserted] = tex->views.emplace(key, view);
+        if (!inserted && view) vkDestroyImageView(dev.device, view, nullptr);
+        return it->second;
+    } catch (const std::exception&) {
+        // (the new view has no owner when its entry cannot be made)
+        if (view) vkDestroyImageView(dev.device, view, nullptr);
+        tex->view_failed_frame = frame_no;
+        return VK_NULL_HANDLE;
+    }
 }
 
 // ---- big ASTC textures kept as BC3 (8 bits a texel, a quarter of RGBA8): decoded into a scratch image a few
@@ -643,13 +1143,71 @@ struct BcPush {
 VkDescriptorSetLayout bc_set = VK_NULL_HANDLE;
 VkPipelineLayout bc_layout = VK_NULL_HANDLE;
 VkPipeline bc_pipe = VK_NULL_HANDLE;
+// ((Triforce) RX_VK_ASTC_BC7=1, off unless set: the big ASTC textures kept as BC7 (mode 6) instead of BC3. Both are 8 bits a
+// texel, the same 16 bytes a block, layer-major in the encoder's output as the copies expect; BC7's mode 6 keeps the colours'
+// gradients and alpha much better (host_shaders/bc7_encoder.comp, a compute port of the WebGPU back end's CPU encoder
+// gpu/render/rx_bc7.cpp). Where the GPU does not sample BC7 or its pipeline cannot be made: BC3, as before. A texture kept as
+// BC1 (all opaque) stays BC1, and one made BC3 again from BC1 is BC3)
+VkPipeline bc7_pipe = VK_NULL_HANDLE;
+bool bc7_ok = false;   // (set by bc_ready once the switch is on and its pipeline is made)
+bool bc7_on() { return bc7_ok; }
+VkFormat bc_kept_format() { return bc7_ok ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK; }
 constexpr uint32_t kBcDim = 2048, kBcLayers = 8;   // the scratch: the largest level a BC3 texture may have
+static_assert(kBcDim == bc_scratch::kDim && kBcLayers == bc_scratch::kMost);
+/// ((Triforce, 11-21, the performance audit's TEX-10) The layers one run decodes and encodes: 1, or RX_VK_BC_LAYERS=<n> up to
+/// kBcLayers (upload_astc_gpu says why one)
+uint32_t bc_layers() {
+    static const uint32_t n = bc_scratch::run_layers(getenv("RX_VK_BC_LAYERS"));
+    return n;
+}
+/// ((Triforce, 11-21, TEX-10) The scratch's layers, its output buffer's and the second scratch's: a run's. They had kBcLayers
+/// whatever the runs used: 140 of the 160 MB held and never written (bc_scratch.h). RX_VK_BC_SCRATCH_FULL=1: kBcLayers, as before
+uint32_t bc_scratch_layers() {
+    static const uint32_t n = bc_scratch::layers(bc_layers(), getenv("RX_VK_BC_SCRATCH_FULL") != nullptr);
+    return n;
+}
 VkImage bc_scratch = VK_NULL_HANDLE;
 VmaAllocation bc_scratch_alloc = nullptr;
 VkImageView bc_scratch_view = VK_NULL_HANDLE;
 VkBuffer bc_out = VK_NULL_HANDLE;
 VmaAllocation bc_out_alloc = nullptr;
 bool bc_scratch_fresh = false;   // (its layout still to be set, in the next upload command buffer)
+// ((Triforce, 11-21, the performance audit's TEX-09) the small scratch, for levels of 1024 or less: bc_small_layers() layers
+// a run. Made and given back with the first; none at RX_VK_BC_SMALL_LAYERS=1, on AMD's cards, or at reduced texture detail.
+// bc_scratch.h has why)
+VkImage bc_small = VK_NULL_HANDLE;
+VmaAllocation bc_small_alloc = nullptr;
+VkImageView bc_small_view = VK_NULL_HANDLE;
+bool bc_small_fresh = false;
+uint32_t bc_small_layers() {
+    static const uint32_t n = bc_scratch::small_layers(getenv("RX_VK_BC_SMALL_LAYERS"), dev.props.vendorID);
+    return n;
+}
+// ((Triforce) RX_VK_BC_LEVELS=1, off unless set: a single-layer BC3 (or BC1) texture's levels re-encoded in groups. Each level
+// was a run of its own: decode into the scratch, full barrier, encode into the output buffer, full barrier, copy into the image,
+// full barrier; 33 full barriers for a texture of 11 levels, nearly all of the small levels' cost. With it a group's levels are
+// decoded one into each layer of the small scratch (a level over its size into the first scratch, one a group), with nothing
+// between them, then encoded each to its own place in the output buffer (the encoder's out_offset), then copied with one command:
+// three full barriers a group of up to bc_small_layers() small levels. The same decoder, encoder and bytes. And at reduced
+// texture detail, where no small scratch is made (36 MB), one of kBcTinyDim a side (2 MB with its share of the output buffer)
+// for these groups alone. Not for layer arrays, BC7 (RX_VK_ASTC_BC7), resized images, or where there is no small scratch
+// (AMD's cards: bc_small_layers). Elsewhere measured: a simulated 4 GB card's walk through Castle Town went from 366 frames over
+// 33 ms to 92)
+constexpr uint32_t kBcTinyDim = 256;
+uint32_t bc_small_px = bc_scratch::kSmallDim;   // (the small scratch's side as it was made: bc_scratch_make, bc_mu held)
+VkImageView bc_small_layer[kBcLayers] = {};     // (a view of each of its layers: a group's levels, one a layer)
+uint64_t bc_out_size = 0;                       // (the output buffer's bytes as made: what a group's levels may fill)
+bool bc_levels_on() {
+    static const bool on = getenv("RX_VK_BC_LEVELS") && atoi(getenv("RX_VK_BC_LEVELS")) != 0;
+    return on;
+}
+void bc_small_layers_drop(std::vector<VkImageView>* to = nullptr) {   // (the layers' views, destroyed or handed to `to`)
+    for (VkImageView& v : bc_small_layer) {
+        if (v && to) to->push_back(v);
+        else if (v) vkDestroyImageView(dev.device, v, nullptr);
+        v = VK_NULL_HANDLE;
+    }
+}
 // (hookshot-amd) a second scratch for textures re-encoded at another size (uneven block levels on AMD): the decoded level
 // is blitted into it, filtered, at the image's size, and encoded from there. Made when an upload of such a texture first
 // needs it, given back with the first scratch.
@@ -657,7 +1215,8 @@ VkImage bc_scratch2 = VK_NULL_HANDLE;
 VmaAllocation bc_scratch2_alloc = nullptr;
 VkImageView bc_scratch2_view = VK_NULL_HANDLE;
 bool bc_scratch2_fresh = false;
-// (the scratch and its buffer, 160 MB, are made when an upload first needs them and given back after RX_VK_BC_IDLE_S seconds
+// (the scratch and its buffer, 160 MB ((Triforce, 11-21, TEX-10) 20 MB a layer of bc_scratch_layers(), so 20 MB by default),
+// are made when an upload first needs them and given back after RX_VK_BC_IDLE_S seconds
 // (20) without one: a title or a load decodes hundreds of textures through them, steady gameplay few (the "given back" line says
 // whether it did).
 // 0: kept for good once made. They have memory objects of their own, so that freeing gives the VRAM back: VMA keeps the empty
@@ -680,7 +1239,7 @@ bool bc_scratch_make() {   // (bc_mu held)
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
     ii.extent = {kBcDim, kBcDim, 1};
     ii.mipLevels = 1;
-    ii.arrayLayers = kBcLayers;
+    ii.arrayLayers = bc_scratch_layers();
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     static const bool pool = getenv("RX_VK_BC_POOL") != nullptr;
@@ -689,8 +1248,42 @@ bool bc_scratch_make() {   // (bc_mu held)
     vi.image = bc_scratch;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kBcLayers};
-    const uint64_t out = (uint64_t)(kBcDim / 4) * (kBcDim / 4) * kBcLayers * 16;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_scratch_layers()};
+    // ((Triforce, 11-21, TEX-09) the small scratch with it. Not at reduced or low texture detail (a card short of VRAM:
+    // its levels then go one layer a run through the first scratch, as before), and not kept if it cannot be made whole)
+    // ((Triforce) RX_VK_BC_LEVELS=1: at reduced detail too, kBcTinyDim a side, for the groups of levels alone)
+    const bool tiny = bc_levels_on() && texture_detail_level() != tex_detail::kFull;
+    if (bc_small_layers() > 1 && (texture_detail_level() == tex_detail::kFull || tiny)) {
+        bc_small_px = tiny ? kBcTinyDim : bc_scratch::kSmallDim;
+        VkImageCreateInfo si = ii;
+        si.extent = {bc_small_px, bc_small_px, 1};
+        si.arrayLayers = bc_small_layers();
+        const char* why = nullptr;
+        if (!create_image(si, bc_small, bc_small_alloc, !pool)) why = "could not be made";
+        else {
+            VkImageViewCreateInfo sv = vi;
+            sv.image = bc_small;
+            sv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_small_layers()};
+            if (vkCreateImageView(dev.device, &sv, nullptr, &bc_small_view) != VK_SUCCESS) why = "has no view";
+            for (uint32_t l = 0; !why && bc_levels_on() && l < bc_small_layers(); l++) {   // (RX_VK_BC_LEVELS: a view a layer)
+                sv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, l, 1};
+                if (vkCreateImageView(dev.device, &sv, nullptr, &bc_small_layer[l]) != VK_SUCCESS) {
+                    bc_small_layers_drop();   // (no groups: its levels go as before)
+                    break;
+                }
+            }
+        }
+        if (why) {
+            bc_small_layers_drop();
+            if (bc_small) destroy_image(bc_small, bc_small_alloc);
+            bc_small = VK_NULL_HANDLE, bc_small_alloc = nullptr, bc_small_view = VK_NULL_HANDLE;
+            static std::atomic<int> small_told{0};
+            if (small_told++ < 2) logf("vk: the small BC3 scratch %s: its levels go one layer a run", why);
+        }
+    }
+    const uint64_t small_out = bc_small ? (uint64_t)(bc_small_px / 4) * (bc_small_px / 4) * bc_small_layers() * 16 : 0;
+    const uint64_t out = std::max(bc_scratch::out_bytes(bc_scratch_layers()), small_out);   // (one buffer: a run of either scratch)
+    bc_out_size = out;
     const VkBufferUsageFlags out_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     const auto make_out = [&] {
         if (create_device_buffer(out, out_usage, bc_out, bc_out_alloc, !pool)) return true;
@@ -706,10 +1299,25 @@ bool bc_scratch_make() {   // (bc_mu held)
         if (bc_scratch_view) vkDestroyImageView(dev.device, bc_scratch_view, nullptr);
         destroy_image(bc_scratch, bc_scratch_alloc);
         bc_scratch = VK_NULL_HANDLE, bc_scratch_view = VK_NULL_HANDLE;
+        bc_small_layers_drop();
+        if (bc_small_view) vkDestroyImageView(dev.device, bc_small_view, nullptr);
+        if (bc_small) destroy_image(bc_small, bc_small_alloc);
+        bc_small = VK_NULL_HANDLE, bc_small_alloc = nullptr, bc_small_view = VK_NULL_HANDLE;
         return false;
     }
     bc_scratch_fresh = true;
+    bc_small_fresh = bc_small != VK_NULL_HANDLE;
     bc_have = true;
+    // ((Triforce, 11-21, the performance audit's TEX-10) its size, by the layers a run uses: bc_scratch.h)
+    static std::atomic<int> made_told{0};
+    if (made_told++ < 4)
+        logf("vk: the BC3 scratch is made: %u layer%s, %llu MB (RX_VK_BC_SCRATCH_FULL=1: 8 layers, 160 MB, as before); the "
+             "small one for levels of %u or less: %s%u layer%s a run, %llu MB (RX_VK_BC_SMALL_LAYERS=1: none)",
+             bc_scratch_layers(), bc_scratch_layers() == 1 ? "" : "s",
+             (unsigned long long)((bc_scratch::mb(bc_scratch_layers(), false) << 20) - bc_scratch::out_bytes(bc_scratch_layers()) + out) >> 20,
+             bc_small_px, bc_small ? "" : "none, ", bc_small ? bc_small_layers() : 1u,
+             (bc_small ? bc_small_layers() : 1u) == 1 ? "" : "s",
+             (unsigned long long)(bc_small ? (uint64_t)bc_small_px * bc_small_px * 4 * bc_small_layers() >> 20 : 0));
     return true;
 }
 
@@ -747,11 +1355,26 @@ bool bc_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = bc_layout;
-    const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &bc_pipe);
+    const VkResult r = texture_compute_pipeline(ci, &bc_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
+    if (const char* e = getenv("RX_VK_ASTC_BC7"); e && atoi(e) != 0) {   // ((Triforce) RX_VK_ASTC_BC7: bc7_on)
+        VkFormatProperties f7{};
+        vkGetPhysicalDeviceFormatProperties(dev.physical, VK_FORMAT_BC7_UNORM_BLOCK, &f7);
+        VkShaderModuleCreateInfo m7{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        m7.codeSize = sizeof BC7_ENCODER_COMP_SPV;
+        m7.pCode = BC7_ENCODER_COMP_SPV;
+        VkShaderModule s7 = VK_NULL_HANDLE;
+        if ((f7.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+            vkCreateShaderModule(dev.device, &m7, nullptr, &s7) == VK_SUCCESS) {
+            ci.stage.module = s7;
+            bc7_ok = texture_compute_pipeline(ci, &bc7_pipe) == VK_SUCCESS;
+            vkDestroyShaderModule(dev.device, s7, nullptr);
+        }
+        if (!bc7_ok) logf("vk: RX_VK_ASTC_BC7: this GPU does not sample BC7 or its encoder could not be made: BC3");
+    }
     state = 1;
-    logf("vk: big ASTC textures are kept as BC3 (re-encoded on the GPU; RX_VK_ASTC_RGBA8=1: as RGBA8)");
+    logf("vk: big ASTC textures are kept as %s (re-encoded on the GPU; RX_VK_ASTC_RGBA8=1: as RGBA8)", bc7_ok ? "BC7 (RX_VK_ASTC_BC7)" : "BC3");
     return true;
 }
 
@@ -762,7 +1385,7 @@ bool bc_scratch2_make() {
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
     ii.extent = {kBcDim, kBcDim, 1};
     ii.mipLevels = 1;
-    ii.arrayLayers = kBcLayers;
+    ii.arrayLayers = bc_scratch_layers();
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     static const bool pool = getenv("RX_VK_BC_POOL") != nullptr;
@@ -771,7 +1394,7 @@ bool bc_scratch2_make() {
     vi.image = bc_scratch2;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kBcLayers};
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_scratch_layers()};
     if (vkCreateImageView(dev.device, &vi, nullptr, &bc_scratch2_view) != VK_SUCCESS) {
         destroy_image(bc_scratch2, bc_scratch2_alloc);
         bc_scratch2 = VK_NULL_HANDLE, bc_scratch2_view = VK_NULL_HANDLE;
@@ -789,7 +1412,9 @@ void bc_encode_resized(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t ow,
 void bc_encode_into(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t n, Texture& dst, uint32_t level,
                     uint32_t layer, int dx, int dy, VkImageView from = VK_NULL_HANDLE) {
     full_barrier(cmd);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bc_pipe);
+    // ((Triforce) RX_VK_ASTC_BC7: an image made BC7 takes the BC7 encoder; BC3 and BC1 images the BC3 one, as before)
+    const bool to_bc7 = !dst.bc1 && linear_twin(dst.format) == VK_FORMAT_BC7_UNORM_BLOCK && bc7_pipe;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, to_bc7 ? bc7_pipe : bc_pipe);
     VkDescriptorImageInfo ii{VK_NULL_HANDLE, from ? from : bc_scratch_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo bi{bc_out, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
@@ -805,8 +1430,14 @@ void bc_encode_into(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t n, Tex
     vkCmdPushConstants(cmd, bc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cmd, (pc.blocks_x + 7) / 8, (pc.blocks_y + 7) / 8, n);
     full_barrier(cmd);
-    const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, n}, {dx, dy, 0}, {w, h, 1}};
-    vkCmdCopyBufferToImage(cmd, bc_out, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    // ((Triforce, 11-21, the performance audit's TEX-09) a region a layer, each at the encoder's own layer stride, in one
+    // copy call: a guard for the runs of several layers, whose layers past the first once came out wrong at the small levels
+    // on an RX 6600. One layer: the one region it always was)
+    VkBufferImageCopy c[kBcLayers];
+    for (uint32_t k = 0; k < n && k < kBcLayers; k++)
+        c[k] = VkBufferImageCopy{bc_scratch::layer_offset(k, w, h, dst.bc1), 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, level, layer + k, 1},
+                                 {dx, dy, 0}, {w, h, 1}};
+    vkCmdCopyBufferToImage(cmd, bc_out, dst.image, VK_IMAGE_LAYOUT_GENERAL, std::min(n, kBcLayers), c);
     full_barrier(cmd);   // (the scratch and the buffer are the next part's)
 }
 
@@ -833,8 +1464,23 @@ bool bc_scratch_layout(VkCommandBuffer cmd, bool resized = false) {
         bc_last_value = rec_value;
     }
     // (a segment's worker: a fresh scratch's layout change in queue order, as a new image's)
-    InitRedirect redirect((bc_scratch2_fresh && bc_scratch2) || bc_scratch_fresh);
+    InitRedirect redirect((bc_scratch2_fresh && bc_scratch2) || bc_scratch_fresh || (bc_small_fresh && bc_small));
     if (redirect.to) cmd = upload_cmd();
+    if (bc_small_fresh && bc_small) {   // ((Triforce, 11-21, TEX-09) the small scratch, once made)
+        bc_small_fresh = false;
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = bc_small;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_small_layers()};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    }
     if (bc_scratch2_fresh && bc_scratch2) {   // (hookshot-amd: the second scratch, once made)
         bc_scratch2_fresh = false;
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -844,7 +1490,7 @@ bool bc_scratch_layout(VkCommandBuffer cmd, bool resized = false) {
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = bc_scratch2;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kBcLayers};
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_scratch_layers()};
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.imageMemoryBarrierCount = 1;
         di.pImageMemoryBarriers = &b;
@@ -859,7 +1505,7 @@ bool bc_scratch_layout(VkCommandBuffer cmd, bool resized = false) {
     b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = bc_scratch;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kBcLayers};
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_scratch_layers()};
     VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     di.imageMemoryBarrierCount = 1;
     di.pImageMemoryBarriers = &b;
@@ -876,23 +1522,27 @@ void bc_scratch_idle() {
     dead.push_back(std::move(d));
     bc_scratch = VK_NULL_HANDLE, bc_scratch_alloc = nullptr, bc_scratch_view = VK_NULL_HANDLE, bc_out = VK_NULL_HANDLE, bc_out_alloc = nullptr;
     bc_have = false, bc_scratch_fresh = false;
+    if (bc_small) {   // ((Triforce, 11-21, TEX-09) the small scratch with it)
+        dead.push_back(Dead{bc_last_value, bc_small, bc_small_alloc, {bc_small_view}, {}});
+        bc_small_layers_drop(&dead.back().views);   // ((Triforce) RX_VK_BC_LEVELS's views of its layers, with it)
+        bc_small = VK_NULL_HANDLE, bc_small_alloc = nullptr, bc_small_view = VK_NULL_HANDLE, bc_small_fresh = false;
+    }
     const bool second = bc_scratch2 != VK_NULL_HANDLE;
     if (second) {   // (hookshot-amd: the second scratch, 128 MB, with it)
         dead.push_back(Dead{bc_last_value, bc_scratch2, bc_scratch2_alloc, {bc_scratch2_view}, {}});
         bc_scratch2 = VK_NULL_HANDLE, bc_scratch2_alloc = nullptr, bc_scratch2_view = VK_NULL_HANDLE, bc_scratch2_fresh = false;
     }
-    logf("vk: the BC3 scratch (%s) unused for %u s: given back", second ? "288 MB, both" : "160 MB", bc_idle_s());
+    logf("vk: the BC3 scratch (%llu MB%s) unused for %u s: given back",
+         (unsigned long long)bc_scratch::mb(bc_scratch_layers(), second), second ? ", both" : "", bc_idle_s());
 }
 
 /// The storage view of one level (every layer) the ASTC decoder writes
 VkImageView astc_target_view(Texture* tex, uint32_t level) {
     const uint64_t key = mix(0xA57C, level);
-    auto it = tex->views.find(key);
-    if (it != tex->views.end()) return it->second;
-    const VkImageView v = make_view(tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                                    level, 1, 0, tex->layers, {}, VK_IMAGE_USAGE_STORAGE_BIT);
-    tex->views[key] = v;
-    return v;
+    return cached_image_view(tex, key, [&](VkResult* result) {
+        return make_view(tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                         level, 1, 0, tex->layers, {}, VK_IMAGE_USAGE_STORAGE_BIT, result);
+    });
 }
 
 // ---- uploads ----
@@ -933,18 +1583,15 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
     if (p && avail >= n) return gpu < (1ull << 40) ? memory_as_submitted(gpu, p, n, scratch) : p;
     if (n >= (32u << 20)) {   // (a big sparse texture's pages, gathered on several threads: the course maps' 349 MB)
         scratch.resize(n);
-        const uint32_t nt = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
+        const uint32_t nt = std::clamp(cpu_count() / 2, 1u, 6u);
         const uint64_t per = ((n + nt - 1) / nt + 0xFFFF) & ~0xFFFFull;
-        std::vector<std::thread> pool;
         auto part = [&](uint32_t t) {
             const uint64_t a = (uint64_t)t * per, b = std::min(n, a + per);
             for (uint64_t at = a; at < b; at += 0x10000)
                 if (!host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, b - at)))
                     std::memset(scratch.data() + at, 0, std::min<uint64_t>(0x10000, b - at));
         };
-        for (uint32_t t = 1; t < nt; t++) pool.emplace_back(part, t);
-        part(0);
-        for (std::thread& t : pool) t.join();
+        ::mkwvk::cxx_escape::fork_join("texture gather", nt, part);
         return scratch.data();
     }
     scratch.assign(n, 0);
@@ -954,14 +1601,25 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
     return scratch.data();
 }
 
-void widen_rows(uint8_t* dst, const uint8_t* src, size_t texels, int from, int to) {
-    const int comp = from / 3;
+/// ((Triforce) The alpha an RGB format widened to RGBA gets: one in the format's own encoding (by component size alone, SNORM8
+/// read -0.008, UNORM16 0.23 and the integer formats 255, 15360 or 0x3F800000)
+uint32_t widen_alpha(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8_SNORM: return 0x7F;
+    case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R16G16B16_UINT:
+    case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT: return 1;
+    case VK_FORMAT_R16G16B16_SFLOAT: return 0x3C00;
+    case VK_FORMAT_R16G16B16_UNORM: return 0xFFFF;
+    case VK_FORMAT_R16G16B16_SNORM: return 0x7FFF;
+    case VK_FORMAT_R32G32B32_SFLOAT: return 0x3F800000;
+    default: return 0xFF;
+    }
+}
+void widen_rows(uint8_t* dst, const uint8_t* src, size_t texels, int from, int to, uint32_t alpha) {
+    const int n = to - from;
     for (size_t i = 0; i < texels; i++) {
         std::memcpy(dst + i * to, src + i * from, from);
-        uint8_t* a = dst + i * to + from;
-        if (comp == 1) a[0] = 0xFF;
-        else if (comp == 2) a[0] = 0x00, a[1] = 0x3C;   // (half 1.0; UNORM16 would want 0xFFFF: close enough for alpha)
-        else { const float one = 1.0f; std::memcpy(a, &one, 4); }
+        std::memcpy(dst + i * to + from, &alpha, n);   // (little endian: the low n bytes)
     }
 }
 
@@ -978,12 +1636,10 @@ bool overlaps(const Ranges* dirty, uint64_t a, uint64_t b) {
 VkImageView astc_level_view(Texture* tex, uint32_t level, uint32_t layer) {
     if (layer == ~0u) return astc_target_view(tex, level);
     const uint64_t key = mix(mix(0xA57D, level), layer);
-    auto it = tex->views.find(key);
-    if (it != tex->views.end()) return it->second;
-    const VkImageView v = make_view(tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                                    level, 1, layer, 1, {}, VK_IMAGE_USAGE_STORAGE_BIT);
-    tex->views[key] = v;
-    return v;
+    return cached_image_view(tex, key, [&](VkResult* result) {
+        return make_view(tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                         level, 1, layer, 1, {}, VK_IMAGE_USAGE_STORAGE_BIT, result);
+    });
 }
 
 /// ASTC decoded on the GPU (Eden's decoder): the layers dirty overlaps (all of them without dirty), each layer's
@@ -994,7 +1650,8 @@ thread_local const char* astc_fail = nullptr;
 
 // ---- (Triforce) opaque ASTC textures kept as BC1 instead of BC3: half the video memory, the same texels (tex_bc1.h says
 // why they are the same; astc_opaque.h which blocks the decoder writes opaque). The Graphics tab's "Opaque textures as BC1"
-// row as the options file had it at the start, Off unless set; RX_VK_TEX_BC1=0 or 1 over it. Only a texture kept as BC3
+// row as the options file had it at the start, on unless it says off ((Triforce, 11-21, TEX-50) and on with no options file,
+// which started at off); RX_VK_TEX_BC1=0 or 1 over it. Only a texture kept as BC3
 // today, not a resized one, and only one first met by a draw that samples it: its blocks in the game's memory are looked
 // at when it is made, and it is made BC1 when all of them are opaque. Every upload into a BC1 image looks again, at the very
 // bytes it stages, and content with alpha (the game wrote its memory anew) makes the texture BC3 for good, as a copy on the
@@ -1005,6 +1662,9 @@ std::atomic<uint64_t> st_bc1_made{0}, st_bc1_saved{0}, st_bc1_back{0};
 bool bc1_on() {
     static const bool on = [] {
         if (!tex_bc1::wanted(getenv("RX_VK_TEX_BC1"), tex_bc1_at_start)) return false;
+        // ((Triforce, 11-21, the performance audit's TEX-50) blocks with a mode a partition are looked at too: astc_opaque.h.
+        // RX_VK_TEX_BC1_PARTS=0: refused unread, as before)
+        astc_opaque::parts_too = !(getenv("RX_VK_TEX_BC1_PARTS") && atoi(getenv("RX_VK_TEX_BC1_PARTS")) == 0);
         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
                                           VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
         const bool can = dev.features.textureCompressionBC &&
@@ -1022,7 +1682,10 @@ bool astc_levels_opaque(const Texture& tex, const uint8_t* layer, uint64_t tail0
     for (uint32_t level = 0; level < tex.levels; level++) {
         const LevelGeo g = level_geo(tex, level);
         const uint64_t off = g.offset - tail0;
-        if (g.offset < tail0 || off >= tail || (off % align)) continue;   // (a level the upload leaves out, as it does)
+        // (a level the upload leaves out, as it does. (Triforce) One at an offset a binding may not start at is decoded too now,
+        // from a copy of its own (upload_astc_gpu's repack), so it is looked at: `align` no longer leaves any out)
+        (void)align;
+        if (g.offset < tail0 || off >= tail) continue;
         if (g.swizzled > tail - off) return false;                        // (its blocks do not all lie in the layer)
         // (the blocks in rows, by the unswizzle the CPU's ASTC path uses: the decoder's SwizzleOffset with the Switch 2
         // tiling reads block (x, y) from the same bytes)
@@ -1073,7 +1736,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     for (uint32_t layer = 0; layer < tex.layers; layer++)
         if (overlaps(dirty, (uint64_t)layer * layer_size + tail0, (uint64_t)(layer + 1) * layer_size)) layers.push_back(layer);
     if (layers.empty()) return true;
-    const bool all = layers.size() == tex.layers;
+    const bool every = layers.size() == tex.layers;
     std::vector<uint8_t> scratch;
     // (Triforce) into an image kept as BC1: the layers' blocks are read once into a copy of their own, that copy is looked
     // at and that copy is staged, so the game writing its memory meanwhile cannot put other blocks into the image than the
@@ -1103,60 +1766,191 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
             return upload_astc_gpu(tex, total, nullptr);
         }
     }
-    const Staging s = staging(tail * layers.size(), std::max<uint64_t>(256, dev.props.limits.minStorageBufferOffsetAlignment));
+    // ((Triforce) the layers staged a stride apart that keeps each one's start, and so each level's, at an offset a storage
+    // buffer may be bound at: at `tail` apart (a multiple of 16 only) a layer past the first was bound at an offset the device's
+    // minStorageBufferOffsetAlignment does not allow (64 on some cards). A layer the storage does not hold whole: its missing
+    // bytes zero, not what the staging held before)
+    const uint64_t alignment = std::max<uint64_t>(256, dev.props.limits.minStorageBufferOffsetAlignment);
+    if (tail > UINT32_MAX - alignment || layers.size() > UINT64_MAX / (tail + alignment)) {
+        astc_fail = "its layer stride is too large";
+        return false;
+    }
+    const uint64_t stride = (tail + alignment - 1) & ~(alignment - 1);
+    const uint64_t staged = (uint64_t)(layers.size() - 1) * stride + tail;
+    const Staging s = staging(staged, alignment);
     if (!s.buffer) {
         astc_fail = "no staging memory for its ASTC blocks";
         return false;
     }
-    for (size_t k = 0; k < layers.size() && !tex.bc1; k++) {
+    for (size_t k = 0; k < layers.size(); k++) {
+        uint8_t* const dest = s.data + k * stride;
+        if (tex.bc1) {   // (its own copy, zero where the storage ends: above)
+            std::memcpy(dest, own.data() + k * tail, tail);
+            continue;
+        }
         const uint64_t at = (uint64_t)layers[k] * layer_size + tail0;
-        if (at >= total) continue;
-        const uint64_t n = std::min(tail, total - at);
-        if (const uint8_t* src = same_snap_read(tex, at, n))   // ((Triforce) a checked re-upload's copy: same_look)
-            std::memcpy(s.data + k * tail, src, n);
-        else
-            std::memcpy(s.data + k * tail, guest_bytes(tex.gpu + at, n, scratch), n);
+        const uint64_t n = at < total ? std::min(tail, total - at) : 0;
+        if (n) {
+            if (const uint8_t* src = same_snap_read(tex, at, n))   // ((Triforce) a checked re-upload's copy: same_look)
+                std::memcpy(dest, src, n);
+            else
+                std::memcpy(dest, guest_bytes(tex.gpu + at, n, scratch), n);
+        }
+        if (n < tail) std::memset(dest + n, 0, tail - n);
     }
-    if (tex.bc1) std::memcpy(s.data, own.data(), own.size());
-    const uint64_t staged = tail * layers.size();
     flush_mapped_range(s.allocation, s.offset, staged);   // (encoded blocks read by the GPU decoder, not necessarily coherent)
     st_bytes += (int64_t)staged;
     VkCommandBuffer cmd = upload_cmd();
+    // ((Triforce) the texels this command buffer decodes, counted dispatch by dispatch: past RX_VK_ASTC_CHUNK_MPX the rest goes
+    // into its next piece, a queue submission of its own (upload_piece_next says why). Between two dispatches only: a run's
+    // decode, encode and copy stay together)
+    AstcChunk chunk(cmd);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipe);
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 4);
+    const uint64_t limit = dev.props.limits.maxStorageBufferRange;
+    // ((Triforce) a level's binding: its own bytes (`bytes`, what the layer holds of them), and a run's layers a stride apart,
+    // never past the device's storage buffer range nor its dispatch's layers. A level the layer does not hold whole, or one at
+    // an offset a binding may not start at, is copied alone into staging of its own (repack: it was left undecoded at a
+    // misaligned offset, and read the next layer's blocks for its missing ones). Its bytes past the binding read as zero:
+    // the decoder's bound on astc_data)
+    struct LevelBind {
+        uint64_t bytes = 0, max_layers = 0;
+        bool repack = false;
+    };
+    const auto level_bind = [&](const LevelGeo& g, uint64_t off, LevelBind& lb) {
+        lb.bytes = std::min<uint64_t>(g.swizzled, tail - off);
+        const bool ok = lb.bytes && lb.bytes <= limit;   // (not: the caller says why)
+        if (ok) {
+            lb.max_layers = std::min<uint64_t>(dev.props.limits.maxComputeWorkGroupCount[2], 1 + (limit - lb.bytes) / stride);
+            lb.repack = (off % align) != 0 || lb.bytes < g.swizzled;
+        }
+        return ok;
+    };
+    const auto bind_range = [&](const LevelBind& lb, uint64_t from, uint32_t n, VkDescriptorBufferInfo& bi) {
+        bi = {s.buffer, s.offset + from, (uint64_t)(n - 1) * stride + lb.bytes};
+        if (!lb.repack) return true;
+        const Staging mip = staging(lb.bytes, alignment);
+        if (mip.buffer) {   // (else the caller says why)
+            std::memcpy(mip.data, s.data + from, lb.bytes);
+            flush_mapped_range(mip.allocation, mip.offset, lb.bytes);
+            bi = {mip.buffer, mip.offset, lb.bytes};
+        }
+        return mip.buffer != VK_NULL_HANDLE;
+    };
     if (tex.bc) {   // (decoded into the scratch a run of consecutive layers at a time, re-encoded, copied in)
         if (!bc_scratch_layout(cmd, tex.bc_resized)) {
             astc_fail = "no memory for the BC3 scratch";
             return false;
         }
+        // ((Triforce) RX_VK_BC_LEVELS=1: a single-layer texture's levels decoded one into each layer of the small scratch (a level
+        // over its size into the first scratch, one a group), then encoded each to its own place in the output buffer and copied
+        // with one command: bc_levels_on. Not BC7, whose encoder takes its offset in bytes; BC1's blocks are half BC3's)
+        const bool to_bc7 = !tex.bc1 && linear_twin(tex.format) == VK_FORMAT_BC7_UNORM_BLOCK && bc7_pipe;
+        const bool grouped = bc_levels_on() && !tex.bc_resized && !to_bc7 && bc_small && bc_small_layer[0] && tex.layers == 1 &&
+                             layers.size() == 1;
+        struct GroupLevel {
+            uint32_t level;
+            VkImageView view;
+            uint32_t w, h;
+            uint64_t off;   // (its blocks' place in bc_out, in the encoder's 8-byte units)
+        };
+        std::vector<GroupLevel> group;
+        uint64_t group_off = 0;
+        uint32_t group_small = 0;
+        bool group_big = false;
+        const uint64_t unit = tex.bc1 ? 1 : 2;        // (8-byte units a block)
+        const uint64_t group_cap = bc_out_size / 8;   // (what bc_out holds, in those units)
+        const auto group_flush = [&](VkCommandBuffer c) {
+            if (group.empty()) return;
+            full_barrier(c);
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, bc_pipe);
+            std::vector<VkBufferImageCopy> copies;
+            for (const GroupLevel& q : group) {
+                VkDescriptorImageInfo qi{VK_NULL_HANDLE, q.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorBufferInfo qb{bc_out, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+                wr[0].dstBinding = 0, wr[0].descriptorCount = 1, wr[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                wr[0].pImageInfo = &qi;
+                wr[1].dstBinding = 1, wr[1].descriptorCount = 1, wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                wr[1].pBufferInfo = &qb;
+                vkCmdPushDescriptorSetKHR(c, VK_PIPELINE_BIND_POINT_COMPUTE, bc_layout, 0, 2, wr);
+                const BcPush qp{(q.w + 3) / 4, (q.h + 3) / 4, q.w, q.h, tex.bc1 ? 0u : 1u, (uint32_t)q.off};
+                vkCmdPushConstants(c, bc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof qp, &qp);
+                vkCmdDispatch(c, (qp.blocks_x + 7) / 8, (qp.blocks_y + 7) / 8, 1);
+                // (the buffer's rows in whole blocks, as the encoder wrote them)
+                copies.push_back(VkBufferImageCopy{(VkDeviceSize)q.off * 8, qp.blocks_x * 4, qp.blocks_y * 4,
+                                                   {VK_IMAGE_ASPECT_COLOR_BIT, q.level, layers[0], 1}, {0, 0, 0}, {q.w, q.h, 1}});
+            }
+            descriptors_disturbed();
+            full_barrier(c);
+            vkCmdCopyBufferToImage(c, bc_out, tex.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)copies.size(), copies.data());
+            full_barrier(c);   // (the scratch and the buffer are the next group's)
+            group.clear(), group_off = 0, group_small = 0, group_big = false;
+        };
+        // (an upload that fails with a group decoded and not encoded: its decoder's writes to the scratch ordered before the next
+        // upload's)
+        struct GroupFailBarrier {
+            VkCommandBuffer& c;
+            std::vector<GroupLevel>& pending;
+            ~GroupFailBarrier() {
+                if (!pending.empty()) full_barrier(c);
+            }
+        } group_fail_barrier{cmd, group};
         for (uint32_t level = 0; level < tex.levels; level++) {
             const LevelGeo g = level_geo(tex, level);
             const uint64_t off = g.offset - tail0;
-            if (g.offset < tail0 || off >= tail || (off % align)) continue;
+            if (g.offset < tail0 || off >= tail) continue;
+            LevelBind lb;
+            if (!level_bind(g, off, lb)) {
+                if (!g.swizzled) continue;
+                astc_fail = "a level past the storage buffer range";
+                return false;
+            }
             const uint32_t iw = std::max(1u, tex.width >> level), ih = std::max(1u, tex.height >> level);
             // (hookshot-amd: a resized BC3 image: the level decodes at the game's size, g.w x g.h, and is encoded at iw x ih)
             AstcPush pc{};
             pc.block_dims[0] = (uint32_t)tex.block_w, pc.block_dims[1] = (uint32_t)tex.block_h;
-            pc.layer_stride = (uint32_t)tail;
+            pc.layer_stride = (uint32_t)stride;
             const uint32_t gobs_x = (g.tw * 16 + 63) >> 6;
             pc.x_shift = 9 + g.tile_h + g.tile_d;
             pc.block_size = gobs_x << pc.x_shift;
             pc.block_height = g.tile_h;
             pc.block_height_mask = (1u << g.tile_h) - 1;
             pc.native_tiling = 1;
+            pc.blocks_x = g.tw, pc.blocks_y = g.th;
             for (size_t k0 = 0; k0 < layers.size();) {
                 size_t k1 = k0 + 1;
                 // (one layer a run: with runs of up to kBcLayers, an array's layers past the run's first came out wrong in the
                 // smaller levels, and Hyrule Field's ground, which samples the terrain's material arrays (1365 x 1365 x 90, ASTC
                 // 8x8) at those levels from a distance, had its tiles outlined in dark lines (RX 6600: none with one layer a run,
                 // nor with the arrays kept as RGBA8). RX_VK_BC_LAYERS=<n>: up to n a run)
-                static const uint32_t run = getenv("RX_VK_BC_LAYERS") ? std::clamp<uint32_t>((uint32_t)atoi(getenv("RX_VK_BC_LAYERS")), 1u, kBcLayers) : 1u;
-                while (k1 < layers.size() && k1 - k0 < run && layers[k1] == layers[k1 - 1] + 1) k1++;
+                // ((Triforce, 11-21, the performance audit's TEX-09) a level the small scratch holds: bc_small_layers()
+                // layers a run through it; any other, bc_layers() through the first (TEX-10: what that one is sized by))
+                // ((Triforce, RX_VK_BC_LEVELS) the small scratch at reduced detail, kBcTinyDim a side, holds a group's levels only)
+                const bool small_fits = bc_scratch::small_level(g.w, g.h, bc_small != VK_NULL_HANDLE, tex.bc_resized) &&
+                                        g.w <= bc_small_px && g.h <= bc_small_px;
+                const bool in_group = grouped && (small_fits || (g.w <= kBcDim && g.h <= kBcDim));
+                const bool small = small_fits && (bc_small_px == bc_scratch::kSmallDim || in_group);
+                const uint32_t run = small ? bc_small_layers() : bc_layers();
+                while (!lb.repack && k1 < layers.size() && k1 - k0 < run && k1 - k0 < lb.max_layers &&
+                       layers[k1] == layers[k1 - 1] + 1)
+                    k1++;
                 const uint32_t n = (uint32_t)(k1 - k0);
+                const uint64_t need = (uint64_t)((iw + 3) / 4) * ((ih + 3) / 4) * unit;
+                // (a group so far goes first: before a level out of it, a second big level, past what bc_out holds, or a new piece)
+                if (!in_group || (!small && group_big) || (!group.empty() && group_off + need > group_cap) ||
+                    chunk.cuts((uint64_t)g.w * g.h * n))
+                    group_flush(cmd);
+                cmd = chunk.before((uint64_t)g.w * g.h * n);   // ((Triforce) this piece, or the next one)
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipe);
-                const uint64_t from = k0 * tail + off;
-                VkDescriptorBufferInfo bi{s.buffer, s.offset + from, staged - from};
-                VkDescriptorImageInfo ii{VK_NULL_HANDLE, bc_scratch_view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorBufferInfo bi{};
+                if (!bind_range(lb, k0 * stride + off, n, bi)) {
+                    astc_fail = "no staging memory for a level of its own";
+                    return false;
+                }
+                const VkImageView into = in_group ? (small ? bc_small_layer[group_small] : bc_scratch_view)
+                                                  : (small ? bc_small_view : bc_scratch_view);
+                VkDescriptorImageInfo ii{VK_NULL_HANDLE, into, VK_IMAGE_LAYOUT_GENERAL};
                 VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
                 w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 w[0].pBufferInfo = &bi;
@@ -1165,37 +1959,62 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
                 vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_layout, 0, 2, w);
                 vkCmdPushConstants(cmd, astc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
                 vkCmdDispatch(cmd, (g.tw + 7) / 8, (g.th + 7) / 8, n);
-                if (tex.bc_resized)
+                if (in_group) {   // ((Triforce, RX_VK_BC_LEVELS) encoded and copied with its group)
+                    group.push_back({level, into, iw, ih, group_off});
+                    group_off += need;
+                    if (small) group_small++;
+                    else group_big = true;
+                    if (group_small >= bc_small_layers()) group_flush(cmd);
+                } else if (tex.bc_resized)
                     bc_encode_resized(cmd, g.w, g.h, iw, ih, n, tex, level, layers[k0]);
                 else
-                    bc_encode_into(cmd, iw, ih, n, tex, level, layers[k0], 0, 0);
+                    bc_encode_into(cmd, iw, ih, n, tex, level, layers[k0], 0, 0, small ? bc_small_view : VK_NULL_HANDLE);
                 k0 = k1;
             }
         }
+        group_flush(cmd);   // ((Triforce, RX_VK_BC_LEVELS) the last group's levels)
         st_astc++;
         return true;
     }
     for (uint32_t level = 0; level < tex.levels; level++) {
         const LevelGeo g = level_geo(tex, level);
         const uint64_t off = g.offset - tail0;
-        if (g.offset < tail0 || off >= tail || (off % align)) continue;
+        if (g.offset < tail0 || off >= tail) continue;
+        LevelBind lb;
+        if (!level_bind(g, off, lb)) {
+            if (!g.swizzled) continue;
+            astc_fail = "a level past the storage buffer range";
+            return false;
+        }
         AstcPush pc{};
         pc.block_dims[0] = (uint32_t)tex.block_w, pc.block_dims[1] = (uint32_t)tex.block_h;
-        pc.layer_stride = (uint32_t)tail;
+        pc.layer_stride = (uint32_t)stride;
         const uint32_t gobs_x = (g.tw * 16 + 63) >> 6;
         pc.x_shift = 9 + g.tile_h + g.tile_d;
         pc.block_size = gobs_x << pc.x_shift;
         pc.block_height = g.tile_h;
         pc.block_height_mask = (1u << g.tile_h) - 1;
         pc.native_tiling = 1;
+        pc.blocks_x = g.tw, pc.blocks_y = g.th;
+        // ((Triforce) a level of more texels than a piece may decode goes a layer a dispatch, so that a piece can end between its
+        // layers (every layer is staged then, in order: layers[k] is k). So does one copied alone, or of more layers than one
+        // binding or dispatch may take)
+        const bool all = every && (!chunk.per || (uint64_t)g.w * g.h * tex.layers <= chunk.per) && !lb.repack &&
+                         layers.size() <= lb.max_layers;
         for (size_t k = 0; k < (all ? 1 : layers.size()); k++) {
             const VkImageView view = astc_level_view(&tex, level, all ? ~0u : layers[k]);
             if (!view) {
                 astc_fail = "no view of a level";
                 return false;
             }
-            const uint64_t from = (all ? 0 : k * tail) + off;
-            VkDescriptorBufferInfo bi{s.buffer, s.offset + from, staged - from};
+            const VkCommandBuffer was = cmd;
+            cmd = chunk.before((uint64_t)g.w * g.h * (all ? tex.layers : 1));
+            if (cmd != was) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipe);   // (a new piece: bound in it)
+            VkDescriptorBufferInfo bi{};
+            if (!bind_range(lb, (all ? 0 : k * stride) + off, all ? tex.layers : 1, bi)) {
+                astc_fail = "no staging memory for a level of its own";
+                return false;
+            }
             VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
             VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
             w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1255,7 +2074,7 @@ bool unswizzle_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = unsw_layout;
-    const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &unsw_pipe);
+    const VkResult r = texture_compute_pipeline(ci, &unsw_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
     state = 1;
@@ -1295,7 +2114,15 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         if (g.td != 1 || g.tile_d || (g.offset % align) || g.offset >= total) return false;
         // (the shader reads whole GOB-block rows: a level whose last one runs past the storage, which the CPU path
         // reads from a zero-padded copy, would read past the pool and fault the device)
-        if (g.offset + (uint64_t)(tex.layers - 1) * tex.L.layer_size + g.swizzled > total) return false;
+        // ((Triforce) without overflow, and the binding below its exact range: within the device's storage buffer range, the
+        // buffer gpu_buffer gave, and a dispatch's layers)
+        if (!tex.layers || !g.swizzled || g.swizzled > total - g.offset ||
+            (tex.layers > 1 && tex.L.layer_size > (total - g.offset - g.swizzled) / (tex.layers - 1)))
+            return false;
+        const uint64_t range = (tex.layers - 1ull) * tex.L.layer_size + g.swizzled;
+        if (range > dev.props.limits.maxStorageBufferRange || (src.size && (range > src.size || g.offset > src.size - range)) ||
+            tex.layers > dev.props.limits.maxComputeWorkGroupCount[2])
+            return false;
     }
     VkCommandBuffer cmd = upload_cmd();
     full_barrier(cmd);
@@ -1308,10 +2135,10 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
                            g.offset + (uint64_t)layer * tex.L.layer_size + g.swizzled);
         if (!any) continue;
         const uint64_t key = mix(0x5B1Cu, mix(level, (uint64_t)vf));
-        VkImageView view;
-        if (auto it = tex.views.find(key); it != tex.views.end()) view = it->second;
-        else view = tex.views[key] = make_view(&tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, vf, VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0,
-                                               tex.layers, {}, VK_IMAGE_USAGE_STORAGE_BIT);
+        const VkImageView view = cached_image_view(&tex, key, [&](VkResult* result) {
+            return make_view(&tex, VK_IMAGE_VIEW_TYPE_2D_ARRAY, vf, VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0,
+                             tex.layers, {}, VK_IMAGE_USAGE_STORAGE_BIT, result);
+        });
         if (!view) return false;
         UnswizzlePush pc{};
         pc.bytes_per_block_log2 = (uint32_t)std::countr_zero((uint32_t)tex.bpb);
@@ -1322,7 +2149,7 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         pc.block_height = g.tile_h;
         pc.block_height_mask = (1u << g.tile_h) - 1;
         pc.native_tiling = 1;
-        VkDescriptorBufferInfo bi{src.buffer, src.offset + g.offset, total - g.offset};
+        VkDescriptorBufferInfo bi{src.buffer, src.offset + g.offset, (tex.layers - 1ull) * tex.L.layer_size + g.swizzled};
         VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1708,6 +2535,7 @@ const uint8_t* same_snap_read(const Texture& tex, uint64_t off, uint64_t n) {
 bool same_copy(Texture& tex) {
     const upload_same::State& s = tex.same;
     if (tl_same_cap < tex.guest_size) {
+        mkwvk::new_wait::NoWait at_once;   // ((Triforce, OS-04) no buffer: no copy, as the comment above says; not a wait at the commit limit)
         tl_same_buf.reset(new (std::nothrow) uint8_t[tex.guest_size]);
         tl_same_cap = tl_same_buf ? tex.guest_size : 0;
     }
@@ -1928,8 +2756,11 @@ void same_unchecked(int why, int route, const Ranges* part, uint64_t whole) {
 /// made). Such an upload stays owed and is tried again (texture_touch, upload_owed.h); any other failure is of an image no
 /// upload fills (multisampled, depth and stencil, a size no upload takes), which trying again does not change
 thread_local bool upload_starved = false;
+void warm_learn(const Texture& tex);   // ((Triforce, 11-22, TEX-23) below, with the textures made ahead)
+thread_local bool warm_looking = false;   // ((and this thread is in the list's look ahead, warm_step_listed: it learns nothing)
 bool upload(Texture& tex, const Ranges* dirty) {
     const auto t0 = std::chrono::steady_clock::now();
+    if (!tex.uploaded) warm_learn(tex);   // ((Triforce, 11-22, TEX-23) a first upload: a draw's, never the list's own look)
     up_route = UP_CPU;
     upload_same::changed(tex.same);   // ((Triforce) whatever it writes into the image: the kept hashes go, but a checked upload's)
     const uint64_t image0 = same_image_id(tex);   // ((Triforce, 11-16) the image before it, for the twin's note below)
@@ -1981,38 +2812,33 @@ bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool wid
     const uint8_t* p = host->gpu_ptr(tex.gpu, &avail);
     if (!p || avail < total) return false;
     const auto t0 = std::chrono::steady_clock::now();
-    std::atomic<bool> found{false};
-    const uint32_t nthreads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
-    const uint64_t per = ((total / nthreads) + 4095) & ~4095ull;
-    auto part = [&](uint32_t t) {
-        const uint64_t a = std::min<uint64_t>(total, (uint64_t)t * per), b = std::min<uint64_t>(total, a + per);
-        for (uint64_t at = a; at < b && !found.load(std::memory_order_relaxed); at += 65536) {
-            const uint64_t end = std::min<uint64_t>(b, at + 65536);
-            uint64_t acc = 0;
-            uint64_t k = at;
-            for (; k + 8 <= end; k += 8) {
-                uint64_t w;
-                std::memcpy(&w, p + k, 8);
-                acc |= w;
-            }
-            for (; k < end; k++) acc |= p[k];
-            if (acc) found.store(true, std::memory_order_relaxed);
-        }
-    };
-    if (nthreads > 1) {
-        std::vector<std::thread> th;
-        for (uint32_t t = 1; t < nthreads; t++) th.emplace_back(part, t);
-        part(0);
-        for (auto& x : th) x.join();
-    } else {
-        part(0);
+    // ((Triforce, 11-21) only the bytes that hold data: on Linux the guest memfd's holes are left unread, guest_holes.h. Anywhere
+    // else, a storage outside the window, or a seek that fails: the whole storage)
+    std::vector<guest_holes::Extent> extents{{0, total}};
+#ifdef __linux__
+    static const bool holes = !(getenv("RX_VK_ZERO_HOLES") && atoi(getenv("RX_VK_ZERO_HOLES")) == 0);
+    static const int memfd = [] {
+        typedef int (*MemfdFn)(void);
+        const MemfdFn fn = (MemfdFn)dlsym(RTLD_DEFAULT, "hos_posix_guest_memfd");
+        return fn ? fn() : -1;
+    }();
+    if (holes && memfd >= 0) {
+        const uint8_t* base = host->guest_base ? host->guest_base() : nullptr;
+        const uint64_t size = host->guest_size ? host->guest_size() : 0;
+        std::vector<guest_holes::Extent> data;
+        if (base && p >= base && total <= size && (uint64_t)(p - base) <= size - total &&
+            guest_holes::fd_data_extents(memfd, (uint64_t)(p - base), total, &data))
+            extents.swap(data);
     }
+#endif
+    const uint64_t read_bytes = guest_holes::bytes(extents);
+    const bool found = guest_holes::any_set(p, extents, std::clamp(cpu_count() / 2, 1u, 8u));
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static std::atomic<int> told{0};
-    if (found.load()) {
+    if (found) {
         if (told.fetch_add(1) < 4)
-            logf("vk: upload: %ux%u NVN %#x (%llu MB) is not all zero (checked in %.1f ms): unswizzled as before", tex.width,
-                 tex.height, tex.nvn_format, (unsigned long long)(total >> 20), ms);
+            logf("vk: upload: %ux%u NVN %#x (%llu MB) is not all zero (checked in %.1f ms, %llu MB read): unswizzled as before",
+                 tex.width, tex.height, tex.nvn_format, (unsigned long long)(total >> 20), ms, (unsigned long long)(read_bytes >> 20));
         return false;
     }
     texture_resident_flush(&tex);
@@ -2026,8 +2852,8 @@ bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool wid
         vkCmdClearColorImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
     }
     if (told.fetch_add(1) < 4)
-        logf("vk: upload: %ux%u NVN %#x (%llu MB) is all zero: cleared on the GPU (checked in %.1f ms)", tex.width, tex.height,
-             tex.nvn_format, (unsigned long long)(total >> 20), ms);
+        logf("vk: upload: %ux%u NVN %#x (%llu MB) is all zero: cleared on the GPU (checked in %.1f ms, %llu MB read)", tex.width,
+             tex.height, tex.nvn_format, (unsigned long long)(total >> 20), ms, (unsigned long long)(read_bytes >> 20));
     return true;
 }
 /// ((Triforce, 11-17) Whether upload_inner may take a way whose bytes are not fixed when it is recorded: the GPU unswizzle reads
@@ -2045,6 +2871,127 @@ bool upload_reads_live(const Texture& tex, const Ranges* dirty) {
     return (!(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) && unswizzle_gpu_takes(tex, total, vf)) ||
            all_zero_takes(tex, total, dirty, widen_from != 0);
 }
+// ---- ((Triforce, 11-21, the performance audit's TEX-14, after Source A's) decoded ASTC used again: astc_reuse.h. This step:
+// the blocks hashed at a texture's first upload, the finalized textures listed, a hit counted. RX_VK_ASTC_REUSE=2; nothing
+// is copied or let go yet, and with the switch off none of this runs ----
+astc_reuse::Mode astc_reuse_mode() {
+    static const astc_reuse::Mode m = astc_reuse::mode(getenv("RX_VK_ASTC_REUSE"));
+    return m;
+}
+std::mutex reuse_mu;
+astc_reuse::Freed<Texture> reuse_freed;   // (reuse_mu)
+std::atomic<int64_t> st_reuse_hits{0}, st_reuse_hit_bytes{0}, st_reuse_hash_ns{0}, st_reuse_hash_bytes{0}, st_reuse_hashed{0},
+    st_reuse_listed{0};
+astc_reuse::Shape reuse_shape(const Texture& t) {
+    return {(uint32_t)t.format, t.width, t.height, t.depth, t.levels, t.layers, t.skip, (uint32_t)t.nvn_format, t.key_layout,
+            t.bc, t.bc_resized, t.bc1, t.bc1_no, t.detail_skip};
+}
+/// (used again at its own address, or going: no longer one to take an image from)
+void reuse_drop(Texture& t) {
+    std::lock_guard lk(reuse_mu);
+    if (t.freed_listed) reuse_freed.unlist(t.blocks_hash, &t), t.freed_listed = false;
+}
+/// The game finalized the texture at t's storage: its decoded ASTC uploaded from memory and never drawn into, of t's own
+/// description, listed to serve the same blocks made again elsewhere
+void reuse_released(const nvn_tex* t) {
+    auto [a, b] = by_gpu.equal_range(t->gpu);
+    for (auto it = a; it != b; ++it) {
+        Texture* x = it->second;
+        if (!x->astc || !x->blocks_hash || !x->uploaded || x->gpu_written || x->freed_listed) continue;
+        if (x->d.format != t->d.format || x->d.width != t->d.width || x->d.height != t->d.height || x->d.depth != t->d.depth ||
+            x->d.levels != t->d.levels || x->d.target != t->d.target)
+            continue;
+        std::lock_guard lk(reuse_mu);
+        reuse_freed.list(x->blocks_hash, x);
+        x->freed_listed = true;
+        st_reuse_listed.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+/// A new decoded ASTC texture's blocks hashed, at its first upload, and a finalized texture with the same blocks and shape
+/// looked for: counted (mode 2). False: the caller decodes, as before
+// ((Triforce) RX_VK_HASH_MEMO=1, off unless set) The blocks' hash remembered by the storage and the shape, with the memory
+// generation it was taken at: the same texture made again over storage no page of which was written since takes it without
+// reading the storage again (measured elsewhere: a turn in Kokiri hashed ~1.8 ms of storage a frame). The generation is taken
+// before the hash, so a write during it makes the memo older than the bytes, never newer. Only with RX_VK_ASTC_REUSE's hashing
+struct HashMemo { astc_reuse::Hash hash; WriteGen gen; };
+std::mutex hash_memo_mu;
+std::unordered_map<uint64_t, HashMemo> hash_memo;   // (hash_memo_mu)
+bool reuse_upload(Texture& tex, uint64_t total) {
+    const auto t0 = std::chrono::steady_clock::now();
+    static const bool memo_on = getenv("RX_VK_HASH_MEMO") && atoi(getenv("RX_VK_HASH_MEMO")) != 0;
+    const uint64_t memo_guest = memo_on && tex.gpu < (1ull << 40) ? tex.gpu : 0;
+    uint64_t memo_key = 0;
+    WriteGen memo_gen{};
+    bool memo_hit = false;
+    if (memo_guest) {
+        memo_key = memo_guest * 0x9E3779B97F4A7C15ull ^ total * 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)tex.nvn_format << 48) ^
+                   ((uint64_t)tex.width << 32) ^ ((uint64_t)tex.height << 16) ^ ((uint64_t)tex.layers << 8) ^ tex.levels;
+        memo_gen = memory_generation();
+        std::lock_guard lk(hash_memo_mu);
+        const auto it = hash_memo.find(memo_key);
+        if (it != hash_memo.end() && !memory_written_since(memo_guest, total, it->second.gen))
+            tex.blocks_hash = it->second.hash, memo_hit = true;
+    }
+    if (!memo_hit) {
+        static thread_local std::vector<uint8_t> scratch;
+        astc_reuse::Hasher h;
+        for (uint64_t at = 0; at < total; at += 64ull << 20) {
+            const uint64_t n = std::min<uint64_t>(64ull << 20, total - at);
+            h.add(guest_bytes(tex.gpu + at, n, scratch), n);
+        }
+        tex.blocks_hash = h.done();
+        if (memo_guest) {
+            std::lock_guard lk(hash_memo_mu);
+            if (hash_memo.size() > 200000) hash_memo.clear();   // (a bound)
+            hash_memo[memo_key] = {tex.blocks_hash, memo_gen};
+        }
+    }
+    st_reuse_hash_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    st_reuse_hash_bytes += (int64_t)total;
+    st_reuse_hashed.fetch_add(1, std::memory_order_relaxed);
+    if (tex.sparse || tex.type != VK_IMAGE_TYPE_2D || !tex.image) return false;
+    Texture* from;
+    {
+        std::lock_guard lk(reuse_mu);
+        if (!reuse_freed.size()) return false;
+        from = reuse_freed.find(tex.blocks_hash, reuse_shape(tex), &tex, [](const Texture* t) { return reuse_shape(*t); });
+        if (!from || !from->image || !from->uploaded || from->gpu_written) return false;
+        reuse_freed.unlist(from->blocks_hash, from);   // (it serves one texture: counted once)
+        from->freed_listed = false;
+    }
+    const int64_t n = st_reuse_hits.fetch_add(1) + 1;
+    st_reuse_hit_bytes += (int64_t)tex.bytes;
+    if (n <= 8 || (n & (n - 1)) == 0)
+        logf("vk: ASTC texture #%u %#llx %ux%u x%u levels %u: the same blocks and shape as #%u %#llx, finalized by the game and "
+             "still in VRAM: a copy would do for the decode (%lld so far, %lld MB; RX_VK_ASTC_REUSE=2 counts only)", tex.id,
+             (unsigned long long)tex.gpu, tex.width, tex.height, tex.layers, tex.levels, from->id, (unsigned long long)from->gpu,
+             (long long)n, (long long)(st_reuse_hit_bytes.load() >> 20));
+    return false;
+}
+/// (every 600 presents, texture_frame) what the hashing cost and what a reuse would have saved
+void reuse_report() {
+    if (astc_reuse_mode() == astc_reuse::kOff || !st_reuse_hashed.load()) return;
+    size_t listed;
+    {
+        std::lock_guard lk(reuse_mu);
+        listed = reuse_freed.size();
+    }
+    logf("vk: decoded ASTC used again (RX_VK_ASTC_REUSE=%d): %lld textures' blocks hashed so far, %lld MB in %lld ms; %lld "
+         "finalized ones listed so far, %zu listed now; %lld new textures had a listed one's blocks and shape, %lld MB of images",
+         (int)astc_reuse_mode(), (long long)st_reuse_hashed.load(), (long long)(st_reuse_hash_bytes.load() >> 20),
+         (long long)(st_reuse_hash_ns.load() / 1000000), (long long)st_reuse_listed.load(), listed,
+         (long long)st_reuse_hits.load(), (long long)(st_reuse_hit_bytes.load() >> 20));
+}
+
+/// ((Triforce) texture_tiles.h) The CPU unswizzle of an upload: a 2D level of complete GOBs eight rows at a time, anything
+/// else (and RX_VK_TILES_FAST=0) through Tegra::Texture::UnswizzleTexture with the alignment its callers gave it (1)
+void unswizzle_upload(std::span<uint8_t> dest, std::span<const uint8_t> src, uint32_t bpb, uint32_t width, uint32_t height,
+                      uint32_t depth, uint32_t tile_h, uint32_t tile_d) {
+    static const bool fast = !(getenv("RX_VK_TILES_FAST") && atoi(getenv("RX_VK_TILES_FAST")) == 0);
+    if (fast && depth == 1 && !tile_d && ::mkwvk::texture_tiles::unswizzle(dest, src, (uint64_t)width * bpb, height, tile_h)) return;
+    Tegra::Texture::UnswizzleTexture(dest, src, bpb, width, height, depth, tile_h, tile_d, 1);
+}
+
 bool upload_inner(Texture& tex, const Ranges* dirty) {
     PROF(PROF_UPLOAD);
     if (!tex.gpu || tex.samples != VK_SAMPLE_COUNT_1_BIT) return false;
@@ -2069,6 +3016,10 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                  (unsigned long long)tex.first_seen);
         }
     }
+    // ((Triforce, 11-21, TEX-14) a new ASTC texture's first upload: its blocks hashed once, whole or its first part
+    // (layer_split.h passes a range), and a finalized one with the same blocks looked for: reuse_upload above)
+    if (tex.astc && !tex.uploaded && !tex.blocks_hash && astc_reuse_mode() != astc_reuse::kOff && reuse_upload(tex, total))
+        return up_route = UP_ASTC, true;
     if (tex.astc && (up_route = UP_ASTC, upload_astc_gpu(tex, total, dirty))) return true;
     up_route = UP_CPU;
     if (tex.bc) return false;   // (no CPU path into BC3)
@@ -2079,8 +3030,41 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
         return up_route = UP_GPU, true;
     const bool linear = nvn_tex_is_linear(&tex.d);
     int widen_from = 0;
-    widened(tex.d.format ? vk_format(tex.nvn_format).format : tex.format, &widen_from);
+    const VkFormat src_vf = tex.d.format ? vk_format(tex.nvn_format).format : tex.format;
+    widened(src_vf, &widen_from);
     if (!tl_up_redirect && upload_all_zero(tex, total, dirty, widen_from != 0)) return true;
+    // ((Triforce) RX_VK_DEPTH_ZERO=1, off unless set) a depth texture's whole upload whose storage, as this route reads it, is all
+    // zero: cleared on the GPU, not unswizzled on the CPU (upload_all_zero takes only live storage of 32 MB and more; these are
+    // 1-9 MB, some in virtual pools). Measured elsewhere in Kokiri: 15 of 25 such reads were of zero storage, the shadow maps
+    // the game draws at one size (816 x 816) and samples at another (812, 813) over the same memory. A depth image cleared to 0
+    // is what unswizzling zero storage makes
+    {
+        static const bool dz_on = getenv("RX_VK_DEPTH_ZERO") && atoi(getenv("RX_VK_DEPTH_ZERO")) != 0;
+        if (dz_on && !tl_up_redirect && !dirty && (tex.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && tex.image && !tex.sparse &&
+            tex.type != VK_IMAGE_TYPE_3D && total < (32ull << 20)) {
+            static thread_local std::vector<uint8_t> zs;
+            const uint8_t* q = guest_bytes(tex.gpu, total, zs);
+            uint64_t acc = 0, i = 0;
+            for (; i + 8 <= total && !acc; i += 8) {
+                uint64_t w;
+                std::memcpy(&w, q + i, 8);
+                acc |= w;
+            }
+            for (; i < total && !acc; i++) acc |= q[i];
+            if (!acc) {
+                texture_resident_flush(&tex);
+                checkpoint_mark(upload_cmd(), tex.gpu, 'u');
+                const VkImageSubresourceRange range{tex.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                const VkClearDepthStencilValue z{0.0f, 0};
+                vkCmdClearDepthStencilImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
+                static std::atomic<int64_t> dz_n{0};
+                if (dz_n.fetch_add(1, std::memory_order_relaxed) < 4)
+                    logf("vk: upload: depth %ux%u NVN %#x (%llu KB) is all zero: cleared on the GPU (RX_VK_DEPTH_ZERO)", tex.width,
+                         tex.height, tex.nvn_format, (unsigned long long)(total >> 10));
+                return true;
+            }
+        }
+    }
     const int src_bpb = tex.bpb;
     const int out_bpb = tex.astc ? 4 : widen_from ? (widen_from == 3 ? 4 : widen_from == 6 ? 8 : 16) : src_bpb;
     const uint32_t copy_layers = tex.type == VK_IMAGE_TYPE_3D ? 1 : tex.layers;
@@ -2127,6 +3111,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 const uint32_t px_h = std::min(g.h - y0 * (uint32_t)tex.block_h, th * (uint32_t)tex.block_h);
                 const uint64_t out_bytes = tex.astc ? (uint64_t)g.w * px_h * g.d * 4 : (uint64_t)g.tw * th * g.td * out_bpb;
                 const Staging st = staging((out_bytes + 15) & ~15ull, 16);
+                // ((Triforce) no staging: the sparse binds queued by the rows before are this image's: bound now, not left in
+                // sparse_binds for the next flush, which binds them into another texture's image)
+                if (!st.buffer) texture_resident_flush(&tex);
                 if (!st.buffer) return upload_starved = true, false;   // (Triforce: owed, tried again: texture_touch)
                 if (buffer && st.buffer != buffer && !copies.empty()) {   // (a new arena: copy what the last one holds)
                     texture_resident_flush(&tex);
@@ -2158,7 +3145,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                     // a frame's upload each, and most of them were under 16 MB
                     static const uint64_t mt_bytes = (uint64_t)(getenv("RX_VK_UNSWIZZLE_MT_MB") ? std::max(1, atoi(getenv("RX_VK_UNSWIZZLE_MT_MB"))) : 4) << 20;
                     const uint32_t nthreads = block_bytes >= mt_bytes && g.td == 1 && !g.tile_d
-                                                  ? std::clamp(std::min<uint32_t>(std::thread::hardware_concurrency() / 2,
+                                                  ? std::clamp(std::min<uint32_t>(cpu_count() / 2,
                                                                                   (uint32_t)(block_bytes >> 21)), 1u, 8u) : 1u;
                     uint64_t avail = 0;
                     const uint8_t* direct = host->gpu_ptr(tex.gpu + from, &avail);
@@ -2202,15 +3189,12 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                                 } else {
                                     rows = src + (uint64_t)a * row_bytes, rows_n = need - (uint64_t)a * row_bytes;
                                 }
-                                Tegra::Texture::UnswizzleTexture(
+                                unswizzle_upload(
                                     std::span<uint8_t>(blocks + a * out_row, (uint64_t)g.tw * h * src_bpb),
-                                    std::span<const uint8_t>(rows, rows_n), (u32)src_bpb, g.tw, h, 1, g.tile_h, 0, 1);
+                                    std::span<const uint8_t>(rows, rows_n), (u32)src_bpb, g.tw, h, 1, g.tile_h, 0);
                             }
                         };
-                        std::vector<std::thread> pool;
-                        for (uint32_t t = 1; t < nthreads; t++) pool.emplace_back(part, t);
-                        part(0);
-                        for (std::thread& t : pool) t.join();
+                        ::mkwvk::cxx_escape::fork_join("texture unswizzle", nthreads, part);
                         static const bool check = getenv("RX_VK_UNSWIZZLE_CHECK") != nullptr;   // (against one thread)
                         if (check && src) {
                             std::vector<uint8_t> ref(block_bytes);
@@ -2222,9 +3206,8 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                                  level, row0, nrow, same ? "same" : "DIFFERENT");
                         }
                     } else {
-                        Tegra::Texture::UnswizzleTexture(std::span<uint8_t>(blocks, block_bytes),
-                                                         std::span<const uint8_t>(src, need), (u32)src_bpb, g.tw, th,
-                                                         g.td, g.tile_h, g.tile_d, 1);
+                        unswizzle_upload(std::span<uint8_t>(blocks, block_bytes), std::span<const uint8_t>(src, need),
+                                         (u32)src_bpb, g.tw, th, g.td, g.tile_h, g.tile_d);
                     }
                     st_unswizzle_bytes += (int64_t)block_bytes;
                     st_unswizzle_ns +=
@@ -2235,9 +3218,28 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                                                            (u32)tex.block_w, (u32)tex.block_h,
                                                            std::span<uint8_t>(out, (size_t)g.w * px_h * g.d * 4));
                 } else if (widen_from) {
-                    widen_rows(out, blocks, (size_t)g.tw * th * g.td, src_bpb, out_bpb);
+                    widen_rows(out, blocks, (size_t)g.tw * th * g.td, src_bpb, out_bpb, widen_alpha(src_vf));
                 }
                 st_bytes += (int64_t)out_bytes;
+                // ((11-28) lab: RX_VK_TEX_SAVE=<w>x<h>[,<w>x<h>...]: those sizes' uploads into RX_VK_TEX_SAVE_DIR as uploaded:
+                // ASTC decoded (RGBA8), others in their blocks. For the Jabu-Jabu bars' textures)
+                if (static const char* save = getenv("RX_VK_TEX_SAVE"); save && level == 0) {
+                    char want[32];
+                    snprintf(want, sizeof want, "%ux%u", tex.width, tex.height);
+                    const char* dir = getenv("RX_VK_TEX_SAVE_DIR");
+                    if (dir && strstr(save, want)) {
+                        static std::atomic<int> saved{0};
+                        char name[512];
+                        snprintf(name, sizeof name, "%s\\tex_%s_vf%d_%llx_y%u_%d.bin", dir, want, (int)tex.format,
+                                 (unsigned long long)tex.gpu, y0, saved++);
+                        if (FILE* f = fopen(name, "wb")) {
+                            fwrite(tex.astc ? out : blocks, 1, tex.astc ? out_bytes : block_bytes, f);
+                            fclose(f);
+                            logf("vk: texture saved: %s (%llu bytes, %ux%u, rows from block %u)", name,
+                                 (unsigned long long)(tex.astc ? out_bytes : block_bytes), g.w, px_h, y0);
+                        }
+                    }
+                }
                 // (a sparse image: only its blocks this holds texels other than zero get memory; the others read
                 // zero unbound, and what the copy writes into them is dropped)
                 if (tex.sparse) {
@@ -2407,6 +3409,9 @@ texture_gone::Record gone_record;   // (which ones went: texture_destroyed_since
 // it: view_keep.h, vk_draw.cpp texture_view_of)
 texture_gone::Record views_gone;
 
+}  // namespace
+void texpack_gone(Texture& tex);   // (below, Evil HD's texture pack)
+namespace {
 void destroy_later(Texture& tex) {
     gone_record.went(tex.id);
     Dead d{tex.last_value, tex.image, tex.allocation, {}, {}};
@@ -2419,6 +3424,7 @@ void destroy_later(Texture& tex) {
     }
     d.memory = tex.sparse_chunks;
     dead.push_back(std::move(d));
+    texpack_gone(tex);   // ((Triforce, 11-24) Evil HD's texture pack: its image and views go with it)
     if (tex.twin3d) {   // (Triforce: its one-slice 3D copy goes with it)
         Dead t{tex.last_value, tex.twin3d, tex.twin3d_alloc, {}, {}};
         for (auto& kv : tex.twin3d_views)
@@ -2427,6 +3433,9 @@ void destroy_later(Texture& tex) {
         tex.twin3d = VK_NULL_HANDLE, tex.twin3d_alloc = nullptr;
         tex.twin3d_views.clear();
     }
+    // ((Triforce) its block attachments go with it, after its views, theirs among them (the Dead above, first in the queue))
+    for (const auto& a : tex.block_attachments) dead.push_back(Dead{tex.last_value, a.image, a.allocation, {}, {}});
+    tex.block_attachments.clear();
     total_bytes -= std::min(total_bytes, tex.bytes + tex.pad);
     views_gone.went(tex.id);   // ((Triforce) its views went: noted, then the generation moves (view_keep.h))
     destroy_gen++;
@@ -2450,7 +3459,9 @@ bool bc1_retype(Texture& x, const char* why) {
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = nullptr;
-    if (!(compact_on() && create_image(ci, image, allocation, false, false, true)) && !create_image(ci, image, allocation)) {
+    // ((Triforce, 11-22, TEX-47) with the memory priorities on, from the textures' pool whether or not it is compacted: create())
+    if (!((compact_on() || dev.memory_priority) && create_image(ci, image, allocation, false, false, true)) &&
+        !create_image(ci, image, allocation)) {
         static std::atomic<int> told{0};
         if (told++ < 16)
             logf("vk: texture #%u %#llx %ux%u x%u kept as BC1 (%s): its BC3 image could not be made", x.id,
@@ -2498,8 +3509,15 @@ bool bc1_retype(Texture& x, const char* why) {
 }
 
 void vw_forget(const Texture& t);   // (below: a destroyed texture leaves the list of GPU-written ones)
+void bake_forget(Texture* tex);     // ((Triforce, 11-26, C36) and the bake write-back's list: bakescan.h)
 void forget_gpu(Texture* tex) {
+    if (tex->freed_listed) reuse_drop(*tex);   // ((Triforce, 11-21, TEX-14) gone: no image to take)
     vw_forget(*tex);
+    bake_forget(tex);
+    if (gpu_write_history_on()) {   // ((Triforce) RX_VK_GPU_WRITE_HISTORY: watched no more)
+        std::lock_guard lk(gpu_wrote_mu);
+        gpu_wrote_hist.forget(tex->id, tex->gpu, tex->gpu + tex->guest_size);
+    }
     auto [a, b] = by_gpu.equal_range(tex->gpu);
     for (auto it = a; it != b; ++it)
         if (it->second == tex) {
@@ -2519,6 +3537,23 @@ bool texture_size_ok(VkImageType type, uint32_t w, uint32_t h, uint32_t z, uint3
     return w <= most && h <= most && z <= lim.maxImageDimension3D && layers <= lim.maxImageArrayLayers &&
            (samples <= 1 || samples == 2 || samples == 4 || samples == 8 || samples == 16);
 }
+/// ((Triforce, 11-22, the performance audit's TEX-86, after Source A's) whether an image the GPU samples in the game's own
+/// compressed format (BC, or ASTC where the driver samples it) is counted by its whole blocks, tex_count.h. It was counted a
+/// byte a texel, and ASTC the 16 bytes of a block for every texel: 64 times an 8 x 8 texture's size, so the budget let
+/// textures go for memory nothing held, and BC1 and BC4 twice. The images the renderer encodes itself (x.bc) were counted
+/// right and are not asked. RX_VK_COUNT_BY_TEXELS=1: as it was. Read at the first such image, and said once)
+bool count_by_blocks() {
+    static const bool on = [] {
+        const bool blocks = !tex_count::by_texels(getenv("RX_VK_COUNT_BY_TEXELS"));
+        if (blocks)
+            logf("vk: textures in the game's own BC or ASTC blocks are counted by whole blocks (RX_VK_COUNT_BY_TEXELS=1: by "
+                 "texels, as before)");
+        else
+            logf("vk: textures in the game's own BC or ASTC blocks are counted by texels, as before (RX_VK_COUNT_BY_TEXELS)");
+        return blocks;
+    }();
+    return on;
+}
 Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw, int bh, int bpb, bool as_target) {
     PROF_EXACT();   // (texture_get's slow path: PROF_TEXGET samples the rest)
     auto tex = std::make_unique<Texture>();
@@ -2526,11 +3561,19 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     x.gpu = t->gpu, x.d = t->d, x.L = t->L, x.nvn_format = t->d.format;
     x.guest = host->gpu_guest(t->gpu);
     x.guest_size = t->L.size;
+    if (ram_census::on()) {   // ((Triforce, 12-01) the RAM census: this texture's storage, ram_census.h)
+        const ram_census::Kind k = as_target ? ram_census::kTexTarget : ram_census::kTexSampled;
+        if (t->gpu < (1ull << 40)) ram_census::mark(k, t->gpu, t->L.size);
+        else
+            for (uint64_t off = 0; off < t->L.size; off += 1ull << ram_census::kPageShift)
+                if (const uint64_t g = host->gpu_guest(t->gpu + off))
+                    ram_census::mark(k, g, std::min<uint64_t>(t->L.size - off, 1ull << ram_census::kPageShift));
+    }
     x.astc = astc, x.block_w = bw, x.block_h = bh, x.bpb = bpb;
     int from = 0;
     vf = widened(vf, &from);
     const bool depth = is_depth_format(vf);
-    x.format = depth ? vf : astc ? VK_FORMAT_R8G8B8A8_UNORM : linear_twin(vf);
+    x.format = image_format_of(vf, astc);
     x.aspect = !depth ? VK_IMAGE_ASPECT_COLOR_BIT
              : vf == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
              : has_stencil(vf) ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
@@ -2557,7 +3600,13 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         static const uint32_t max_dim = getenv("RX_VK_TEX_MAX_DIM") ? (uint32_t)atoi(getenv("RX_VK_TEX_MAX_DIM")) : 2048;
         static const uint64_t max_bytes = (uint64_t)(getenv("RX_VK_TEX_MAX_MB") ? atoi(getenv("RX_VK_TEX_MAX_MB")) : 1536) << 20;
         const uint32_t texel = astc ? 4 : std::max(1, bpb / std::max(1, bw * bh));
-        auto bytes_at = [&](uint32_t skip) {
+        // ((Triforce, 11-22, TEX-86) the game's own BC or ASTC blocks, sampled as they are (nothing is kept as BC3 yet here:
+        // x.format is the game's format, RGBA8 for ASTC that is decoded): by whole blocks, where it was at least a byte a texel)
+        const bool native_blocks = (is_bc(x.format) || is_astc(x.format)) && count_by_blocks();
+        auto bytes_at = [&](uint32_t skip) -> uint64_t {
+            if (native_blocks)
+                return tex_count::bytes(x.width, x.height, x.depth, skip, x.levels, x.layers, (uint32_t)bw, (uint32_t)bh,
+                                        (uint32_t)bpb) * std::max(1, d.samples);
             uint64_t px = 0;
             for (uint32_t l = skip; l < x.levels; l++)
                 px += (uint64_t)std::max(1u, x.width >> l) * std::max(1u, x.height >> l) * std::max(1u, x.depth >> l);
@@ -2636,8 +3685,14 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         static const bool all = [] {
             if (const char* e = getenv("RX_VK_ASTC_BC_ALL")) return e[0] == '1';
             uint64_t used = 0, allowed = 0;
-            const bool small = vram_usage(&used, &allowed) && astc_bc_policy::all_by_vram(allowed);
-            if (small) logf("vk: %llu MB of VRAM allowed: all large ASTC textures kept as BC3", (unsigned long long)(allowed >> 20));
+            // ((Triforce, 11-22, the performance audit's TEX-12, after Source A's) and on every integrated GPU, whose allowance
+            // is a share of the system's RAM: astc_bc_policy::all. An allowance that is not known counts as 0, as it did)
+            if (!vram_usage(&used, &allowed)) allowed = 0;
+            const bool integrated = dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            const bool small = astc_bc_policy::all(allowed, integrated);
+            if (small)
+                logf("vk: %llu MB of VRAM allowed%s: all large ASTC textures kept as BC3", (unsigned long long)(allowed >> 20),
+                     integrated ? ", an integrated GPU" : "");
             return small;
         }();
         const uint64_t min_bytes = (bw * bh >= 36 || all) ? low : 64ull << 20;
@@ -2688,7 +3743,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                          n_rgba8, (unsigned long long)mb_saved);
                 x.width = ew, x.height = eh, x.levels = el;
                 x.bc = true, x.bc_resized = resize;
-                x.format = VK_FORMAT_BC3_UNORM_BLOCK;
+                x.format = bc_kept_format();   // ((Triforce) BC7 with RX_VK_ASTC_BC7)
             } else {
                 n_rgba8++;
                 if (n_rgba8 <= 4 || (n_rgba8 & (n_rgba8 - 1)) == 0)
@@ -2697,7 +3752,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             }
         } else if (bc_candidate && bc_ready()) {
             x.bc = true;
-            x.format = VK_FORMAT_BC3_UNORM_BLOCK;
+            x.format = bc_kept_format();   // ((Triforce) BC7 with RX_VK_ASTC_BC7)
             // (Triforce) as BC1 when the row or the switch asks for it and every block its storage holds now is opaque (above,
             // "opaque ASTC textures kept as BC1"). Not one first met as a render target or a copy's destination: its
             // content comes from the GPU, which nothing here looks at
@@ -2710,8 +3765,10 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                 const uint64_t n = ++st_bc1_made;
                 if (n <= 4 || (n & (n - 1)) == 0)
                     logf("vk: texture %#llx %ux%u x%u, %u levels: every block opaque, kept as BC1 (%llu so far, %llu MB less than "
-                         "as BC3; %llu made BC3 again)", (unsigned long long)t->gpu, x.width, x.height, x.layers, x.levels,
-                         (unsigned long long)n, (unsigned long long)(saved >> 20), (unsigned long long)st_bc1_back.load());
+                         "as BC3; %llu made BC3 again; %llu blocks with a mode a partition read as opaque so far, "
+                         "RX_VK_TEX_BC1_PARTS=0: those refused)", (unsigned long long)t->gpu, x.width, x.height, x.layers, x.levels,
+                         (unsigned long long)n, (unsigned long long)(saved >> 20), (unsigned long long)st_bc1_back.load(),
+                         (unsigned long long)astc_opaque::parts_passed.load(std::memory_order_relaxed));
             }
         }
     }
@@ -2751,21 +3808,11 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         // stayed zero, and the foliage's dithered LOD crossfade, which reads them, left trees bare at mid distance, #1151.
         // 3D images take the usage on the driver's word for the 2D one: the query does not cover 2D_ARRAY_COMPATIBLE's
         // per-slice attachment views)
-        // ((Triforce) not for 3D images on NVIDIA's Pascal and older (device IDs below 0x1e00: GTX 10 series, GTX 900): that
-        // driver takes the usage and the per-slice views, then loses the device on the first draw or even a clear into one
-        // (upstream #2327: GTX 1080, driver 581.80; here a GTX 1070, 581.80, at the area load after the opening cutscene and
-        // at every save load). Without the usage the views are not made and the noise pass is left out there (draw(): trees
-        // bare at mid distance, as before #1151) until upstream's separate-attachment path is ported. RX_VK_BC3D_TARGET=1:
-        // the usage anyway, =0: never)
-        static const int bc3d_env = getenv("RX_VK_BC3D_TARGET") ? atoi(getenv("RX_VK_BC3D_TARGET")) : -1;
-        const bool old_nvidia = dev.props.vendorID == 0x10de && dev.props.deviceID < 0x1e00;
-        const bool bc3d_target = bc3d_env >= 0 ? bc3d_env != 0 : !old_nvidia;
-        if (x.type == VK_IMAGE_TYPE_3D && !bc3d_target) {
-            static std::atomic<int> told{0};
-            if (told++ == 0)
-                logf("vk: 3D BC images are not made render targets (%s; NVIDIA before Turing loses the device on them): the "
-                     "noise pass is left out (RX_VK_BC3D_TARGET=1: made anyway)",
-                     bc3d_env == 0 ? "RX_VK_BC3D_TARGET=0" : "NVIDIA device id below 0x1e00");
+        // ((Triforce) not for 3D images on NVIDIA's Pascal and older (bc3d_way: that driver takes the usage and the per-slice
+        // views, then loses the device on the first draw or even a clear into one). There the slices are drawn into through
+        // block attachments of their own (texture_attachment), which need no usage of the BC image but its transfers; with
+        // RX_VK_BC3D_TARGET=0 not at all, and the noise pass is left out (draw(): trees bare at mid distance))
+        if (x.type == VK_IMAGE_TYPE_3D && bc3d_way() != 1) {
         } else if (format_props(raw).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
             // (asked with the flags a 3D image is made with below; a refused image is made again without the usage)
             const VkImageCreateFlags asked = flags | (x.type != VK_IMAGE_TYPE_3D ? 0u
@@ -2813,9 +3860,32 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     x.create_flags = ci.flags;
     // (hookshot, RX_VK_COMPACT) an image that is not a render target's: from the textures' own pool, the one compacted
     const bool in_textures = compact_on() && !x.sparse && !(as_target && !is_bc(x.format) && !is_astc(x.format));
+    // ((Triforce, 11-22, the performance audit's TEX-47, after Source A's) and with the memory priorities on
+    // (RX_VK_MEMORY_PRIORITY and VK_EXT_memory_priority: dev.memory_priority) from that pool too when it is not compacted:
+    // the textures shared the other images' pool then, DLSS's among them, and could not be ranked below them. The
+    // compaction itself stays as RX_VK_COMPACT says (compact_step and the budget ask compact_on alone))
+    const bool ranked = !in_textures && dev.memory_priority && !x.sparse && !(as_target && !is_bc(x.format) && !is_astc(x.format));
+    ImageNeed need{&ci};   // ((Triforce) a render target's requirements, asked of the driver once, when something reads them)
     if (x.sparse) {
         ci.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
-        bool ok = vkCreateImage(dev.device, &ci, nullptr, &x.image) == VK_SUCCESS;
+        // (the sparse flags and usage within the device's limits for them: extent, levels, layers, samples)
+        const auto fits = [&] {
+            VkImageFormatProperties ifp{};
+            return vkGetPhysicalDeviceImageFormatProperties(dev.physical, ci.format, ci.imageType, ci.tiling, ci.usage,
+                                                            ci.flags, &ifp) == VK_SUCCESS &&
+                   ci.extent.width <= ifp.maxExtent.width && ci.extent.height <= ifp.maxExtent.height &&
+                   ci.extent.depth <= ifp.maxExtent.depth && ci.mipLevels <= ifp.maxMipLevels &&
+                   ci.arrayLayers <= ifp.maxArrayLayers && (ci.samples & ifp.sampleCounts);
+        };
+        // (a compressed one the driver refuses sparse with its raw attachment usage, or then its raw storage usage, the
+        // residency query above did not ask about: asked again without it, as a compressed image refused is made below;
+        // its raw views are then not made)
+        bool ok = fits() ||
+                  ((ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && is_bc(x.format) &&
+                   (ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, x.usage = ci.usage, fits())) ||
+                  ((ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) && is_bc(x.format) &&
+                   (ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT, x.usage = ci.usage, fits()));
+        ok = ok && vkCreateImage(dev.device, &ci, nullptr, &x.image) == VK_SUCCESS;
         if (ok) {
             VkMemoryRequirements mr{};
             vkGetImageMemoryRequirements(dev.device, x.image, &mr);
@@ -2849,8 +3919,15 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
              x.sparse_req.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT ? ", one for all layers" : " a layer");
     } else if (in_textures && create_image(ci, x.image, x.allocation, false, false, true)) {
         // (made in the textures' pool; one refused there is made as any other, below)
-    } else if (!(pool_key && pool_take(pool_key, x.image, x.allocation, x.views)) && (st_pool_made += pool_key != 0, true) &&
-               !create_image(ci, x.image, x.allocation, false, as_target && !is_bc(x.format) && !is_astc(x.format)) &&
+    } else if (ranked && create_image(ci, x.image, x.allocation, false, false, true)) {
+        // ((Triforce, 11-22, TEX-47) the same pool, for its priority alone; one refused there is made as any other, below)
+    } else if (!(pool_key && (pool_take(pool_key, x.image, x.allocation, x.views) || pool_take_memory(need, x.image, x.allocation))) &&
+               (st_pool_made += pool_key != 0, true) &&
+               // ((Triforce, RX_VK_TARGET_REUSE_MEMORY=2) one of the pooled kind on an allocation of its size class, so the next
+               // of a slightly different size takes it: not while VRAM is short, where its room costs most)
+               !(pool_key && reuse_memory_level() >= 2 && pool_tier == 0 && !pool_pressed &&
+                 create_image_in_class(need, x.image, x.allocation)) &&
+               !create_image(ci, x.image, x.allocation, false, as_target && !is_bc(x.format) && !is_astc(x.format), false, &need) &&
                // (a compressed image refused: made again without its raw attachment usage, then without its raw storage
                // usage, as #1332 does; its raw views are then not made, as before)
                !((ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && is_bc(x.format) &&
@@ -2869,6 +3946,11 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         px += (uint64_t)std::max(1u, x.width >> l) * std::max(1u, x.height >> l) * std::max(1u, x.depth >> l);
     const uint32_t texel = x.bc || is_bc(x.format) ? 1 : astc ? 4 : std::max(1, from ? (from == 3 ? 4 : from == 6 ? 8 : 16) : bpb);
     x.bytes = x.sparse ? 0 : px * x.layers * texel * x.samples;   // (a sparse image's: as its layers are bound)
+    // ((Triforce, 11-22, TEX-86) the game's own BC or ASTC blocks: whole blocks (tex_count.h), not a byte or 16 a texel. The pad
+    // below still lifts the count to what the allocator gave)
+    if (!x.sparse && !x.bc && (is_bc(x.format) || is_astc(x.format)) && count_by_blocks())
+        x.bytes = tex_count::bytes(x.width, x.height, x.depth, 0, x.levels, x.layers, (uint32_t)bw, (uint32_t)bh, (uint32_t)bpb) *
+                  x.samples;
     if (x.bc1) x.bytes = tex_bc1::bytes(x.width, x.height, x.levels, x.layers);   // (Triforce: eight bytes a block, half of BC3's)
     // (the budget counts what the allocator gave it: the texels' 8% short of that over a scene's 2000 textures, 3228 MB counted for 3504
     // MB held, and a budget of 4035 MB took 4300. RX_VK_COUNT_BY_ESTIMATE=1: the texels)
@@ -2932,6 +4014,10 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     }
     textures.emplace(key, std::move(tex));
     by_gpu.emplace(p->gpu, p);
+    if (gpu_write_history_on()) {   // ((Triforce) RX_VK_GPU_WRITE_HISTORY: its storage watched for the writes after its draws)
+        std::lock_guard lk(gpu_wrote_mu);
+        gpu_wrote_hist.watch(p->id, p->gpu, p->gpu + p->guest_size);
+    }
     watch_tex(p, "made");
     if (come_back_noted.load(std::memory_order_relaxed)) {   // ((Triforce) one the live line let go, back: the come-back pause)
         std::lock_guard lk(come_back_mu);
@@ -3038,7 +4124,57 @@ void full_barrier(VkCommandBuffer cmd, const char* why) {
 
 namespace {
 std::atomic<int64_t> st_pass_relaxed{0};
+std::atomic<int64_t> st_game_frag{0};
 } // namespace
+int64_t game_barriers_frag() { return st_game_frag.load(std::memory_order_relaxed); }
+// ((Triforce, 12-02) The game's barrier. NVN's bits say what it orders: NVN_BARRIER_ORDER_PRIMITIVES (0x1) every stage of the
+// work after it behind the work before, NVN_BARRIER_ORDER_FRAGMENTS (0x2) only the fragment processing after it,
+// NVN_BARRIER_ORDER_INDIRECT_DATA (0x8) the indirect arguments; the 0x10.. bits invalidate caches, which a Vulkan barrier's
+// access masks do. At his save's spot 97 of the 145 a frame are 0x12 (fragments + textures): recorded full, the GPU drained,
+// and the next pass's vertex work waited for the last fragment before it. RX_VK_GAME_BARRIER=frag: for ORDER_FRAGMENTS without
+// ORDER_PRIMITIVES or ORDER_INDIRECT_DATA, every earlier write made visible to every stage after it but the vertex side
+// (vertex input, vertex, tessellation, geometry, task, mesh): those may run ahead, as NVN allows. The pass start right after
+// adds nothing (pass_start_barrier); a dispatch, copy or clear after it is ordered by the dst stages here. Off: full, as before
+void game_barrier(VkCommandBuffer cmd, int32_t bits) {
+    static const bool frag = [] {
+        const char* e = getenv("RX_VK_GAME_BARRIER");
+        const bool on = e && std::strcmp(e, "frag") == 0;
+        logf("vk: the game's barriers: %s (RX_VK_GAME_BARRIER=frag: those that order fragments only, for the fragment side alone)",
+             on ? "those that order fragments only, for the fragment side alone" : "full, all of them");
+        return on;
+    }();
+    const bool frag_only = (bits & 0x2) && !(bits & (0x1 | 0x8));
+    if (!frag || !frag_only || rules_aside() || event_writes_held(cmd)) {
+        full_barrier(cmd, "barrier (the game's nvnCommandBufferBarrier)");
+        return;
+    }
+    CmdWork& w = cmd_work(cmd);
+    if (!w.known) {
+        full_barrier(cmd, "barrier (the game's nvnCommandBufferBarrier)");
+        return;
+    }
+    if (work_right_after(w, w.barrier_at)) {   // (a full one right before: this orders nothing more)
+        st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    st_game_frag.fetch_add(1, std::memory_order_relaxed);
+    st_barriers_made.fetch_add(1, std::memory_order_relaxed);
+    GprofSpan gp(cmd, "barrier (the game's, fragments)");
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                     VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+    w.barrier_at = UINT64_MAX;   // (not a full one: a full barrier after it is recorded)
+    w.game_frag_at = work_at(w);
+}
 void note_pass_end(VkCommandBuffer cmd) {
     CmdWork& w = cmd_work(cmd);
     w.pass_end_at = work_at(w);
@@ -3065,6 +4201,7 @@ void pass_start_barrier(VkCommandBuffer cmd) {
     // ((Triforce, P4) the pass ended on this command buffer with nothing recorded into it since, by its own count (cmd_work.h): beside
     // the helper threads too)
     CmdWork& w = cmd_work(cmd);
+    if (work_right_after(w, w.game_frag_at)) return;   // ((12-02) the game's own barrier just ordered this pass's fragment side)
     if (!pass_barrier::relaxed(game && !rules_aside(), work_right_after(w, w.pass_end_at))) {
         full_barrier(cmd, "barrier (pass start)");
         return;
@@ -3116,6 +4253,7 @@ void pass_resume_barrier(VkCommandBuffer cmd) {
 void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
     // ((Triforce, P4) a new recording's command buffers start afresh at their begin, whatever their handles held: vk_work.h work_begun)
     up_cmd = upload;
+    up_chain_drop(upload);   // ((Triforce) pieces of a use of it that never reached a submit: upload_piece_next)
     if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
     rec_value = value;
     up_used = false;
@@ -3126,11 +4264,44 @@ VkCommandBuffer upload_command_buffer() {
     return upload_cmd();
 }
 bool texture_uploads_recorded() {
-    if (memory_rb_refresh(up_cmd)) up_used = true;   // (PR 430: readback pages from guest memory, last of the uploads)
+    if (memory_rb_refresh(up_piece_last(up_cmd))) up_used = true;   // (PR 430: readback pages from guest memory, last of the uploads)
     memory_mirror_binds_flush();   // (Triforce: the memory of the mirrors' new pieces, bound before this recording is submitted)
     memory_table_flush();   // (vk_memory.cpp: the page table's changes, after this recording's mirror copies)
-    if (up_used) full_barrier(up_cmd);   // (before the recording that reads them)
+    // ((Triforce) up_piece_last: the piece the uploads went on in, where ASTC uploads were cut: upload_piece_next)
+    if (up_used) full_barrier(up_piece_last(up_cmd));   // (before the recording that reads them)
     return up_used;
+}
+size_t texture_upload_pieces(VkCommandBuffer base, std::vector<UploadPiece>& out) {
+    if (!up_chains_any.load(std::memory_order_acquire)) return 0;
+    std::vector<UploadPiece> got;
+    {
+        std::lock_guard lk(up_chain_mu);
+        const auto it = up_chains.find(base);
+        if (it == up_chains.end()) return 0;
+        got = std::move(it->second.pieces);
+        for (const UploadPiece& p : got) up_piece_base.erase(p.cmd);
+        up_pieces_live.fetch_sub((int)got.size(), std::memory_order_release);
+        up_chains.erase(it);
+        up_chains_any.fetch_sub(1, std::memory_order_release);
+    }
+    for (UploadPiece& p : got) {
+        const VkResult r = vkEndCommandBuffer(p.cmd);
+        p.ended = r == VK_SUCCESS;
+        static std::atomic<int> told{0};
+        if (!p.ended && told.fetch_add(1, std::memory_order_relaxed) < 8)
+            logf("vk: a piece of an upload command buffer could not be ended (%d): not sent, its uploads lost", (int)r);
+        out.push_back(p);
+    }
+    return got.size();
+}
+void texture_upload_pieces_free(std::vector<UploadPiece>& pieces) {
+    if (pieces.empty()) return;
+    std::lock_guard lk(up_chain_mu);
+    up_piece_spare.insert(up_piece_spare.end(), pieces.begin(), pieces.end());
+    pieces.clear();
+}
+VkCommandBuffer texture_upload_last(VkCommandBuffer base) {
+    return up_piece_last(base);
 }
 
 int view_nvn_format(const nvn_tex* t, const nvn_view* v) {
@@ -3239,6 +4410,8 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
         }
     } else {
         tex = it->second.get();
+        // ((Triforce, 11-22, TEX-23) one the list's look made ahead, at its first draw: learnt, as an upload a draw makes is)
+        if (tex->warmed && for_sampling && !warm_looking) tex->warmed = false, warm_learn(*tex);
     }
     return texture_touch(tex, for_sampling);
 }
@@ -3274,12 +4447,223 @@ void texture_warm_note(int slot) {
     std::lock_guard lk(warm_mu);
     if (warm_pending.size() < tex_warm::kMaxPending && warm_noted.insert(slot).second) warm_pending.push_back({slot, frame_no});
 }
+
+// ---- (Triforce, 11-22, the performance audit's TEX-23, after Source A's) The list of what was drawn (tex_warm.h; with
+// RX_VK_TEX_WARM=1 and RX_VK_TEX_WARM_LIST=1 or 2, else none of it runs) ----
+// A BC or ASTC texture's storage is noted with the time the game made it (texture_warm_born, at the texture's creation; its
+// release forgets it). A draw's first upload of one made 90 s ago or less, or the first draw of one the look made ahead, puts
+// its place in the list; the look itself learns nothing (warm_looking). At the look the ripe slots the list names are made
+// while they have a room of their own (tex_warm::listed_room); with 1 the others wait in a second queue, made only when no
+// noted slot is left ripe and the 40% rule allows; with 2 they are left to their draws. The list is read before its first use
+// and saved every 300 presents when it changed (texture_frame), whole (file_whole.h)
+namespace {
+std::mutex warm_born_mu;
+std::unordered_map<uint64_t, int64_t> warm_born;   // (a BC or ASTC storage's GPU address: when the game made it; warm_born_mu)
+constexpr size_t kBornMost = 1u << 18;            // (storages noted at most: more are not, and are not learnt)
+std::mutex warm_list_mu;
+std::unordered_set<uint64_t> warm_list;           // (the places of what was drawn; warm_list_mu)
+bool warm_list_changed = false;                   // (warm_list_mu)
+std::deque<int> warm_unlisted;                    // (with 1: ripe slots the list does not name; the recording thread's)
+int64_t st_list_listed, st_list_noroom, st_list_unlisted, st_list_left;   // (the recording thread's)
+std::atomic<int64_t> st_list_learnt{0};
+int64_t warm_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+std::string warm_list_path() {
+    char exe[MAX_PATH];
+    const DWORD n = game_module_path(exe, MAX_PATH);
+    const std::string dir(exe, n);
+    return dir.substr(0, dir.find_last_of("\\/") + 1) + "triforce_textures_drawn.bin";
+}
+/// A texture's place: its shape and eight samples of its bytes, at its storage's address (0: its bytes could not be read)
+uint64_t warm_place_of(const nvn_texdesc& d, const nvn_texlayout& L, uint64_t gpu) {
+    const tex_warm::Shape s{d.width, d.height, d.depth, d.levels, (uint32_t)d.format, (uint32_t)d.target, L.layers, L.size};
+    uint8_t b[tex_warm::kSamples * tex_warm::kSampleBytes] = {};
+    const uint64_t n = tex_warm::sample_len(L.size);
+    if (!gpu || !n) return 0;
+    for (int i = 0; i < tex_warm::kSamples; i++)
+        if (!host->gpu_read(gpu + tex_warm::sample_at(L.size, i), b + i * tex_warm::kSampleBytes, n)) return 0;
+    return tex_warm::place(tex_warm::signature(s, b), gpu);
+}
+} // namespace
+/// RX_VK_TEX_WARM_LIST, with RX_VK_TEX_WARM on: 0 (unset: every registered slot, as before), 1 or 2 (tex_warm.h)
+int texture_warm_list_mode() {
+    static const int mode = [] {
+        const int m = texture_warm_on() ? tex_warm::list_mode_of(getenv("RX_VK_TEX_WARM_LIST")) : 0;
+        if (m)
+            logf("vk: textures made ahead by the list of what was drawn (RX_VK_TEX_WARM_LIST=%d): %s; the list is "
+                 "triforce_textures_drawn.bin beside the game", m,
+                 m == 1 ? "the listed first, while 256 MB more fit the budget, the others after them by the 40% rule"
+                        : "the listed alone, while 256 MB more fit the budget");
+        return m;
+    }();
+    return mode;
+}
+namespace {
+/// The list as the file has it, once, before the first look or the first learning; a file that is not whole loads nothing
+void warm_list_load_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::unordered_set<uint64_t> had;
+        std::vector<uint8_t> b;
+        bool ok = false;
+        if (FILE* f = fopen(warm_list_path().c_str(), "rb")) {
+            uint8_t chunk[65536];
+            size_t n;
+            while (b.size() <= (tex_warm::kListMost + 8) * 8 && (n = fread(chunk, 1, sizeof chunk, f)) > 0) b.insert(b.end(), chunk, chunk + n);
+            fclose(f);
+            ok = tex_warm::decode(b.data(), b.size(), had);
+        }
+        std::lock_guard lk(warm_list_mu);
+        for (const uint64_t p : had) tex_warm::remember(warm_list, p);
+        logf("vk: the list of what was drawn: %zu textures read%s", had.size(),
+             b.empty() ? " (no file yet)" : ok ? "" : " (the file was not a whole one of this version: not read)");
+    });
+}
+/// A texture a draw used: learnt when the list is on, it is BC or ASTC, and the game made its storage 90 s ago or less
+void warm_learn(const Texture& tex) {
+    if (warm_looking || !texture_warm_list_mode() || !tex.gpu || tex.gpu >= (1ull << 39)) return;
+    int64_t born = 0;
+    {
+        std::lock_guard lk(warm_born_mu);
+        const auto it = warm_born.find(tex.gpu);
+        if (it == warm_born.end()) return;
+        born = it->second;
+    }
+    if (!tex_warm::learnable(born, warm_now_ns())) return;
+    const uint64_t p = warm_place_of(tex.d, tex.L, tex.gpu);
+    if (!p) return;
+    warm_list_load_once();
+    std::lock_guard lk(warm_list_mu);
+    if (tex_warm::remember(warm_list, p)) warm_list_changed = true, st_list_learnt.fetch_add(1, std::memory_order_relaxed);
+}
+/// (texture_frame, at its looks) the list saved every kSaveEvery presents when it changed
+void warm_list_save_due() {
+    if (!texture_warm_list_mode() || frame_no % tex_warm::kSaveEvery) return;
+    std::vector<uint8_t> b;
+    {
+        std::lock_guard lk(warm_list_mu);
+        if (!warm_list_changed) return;
+        warm_list_changed = false;
+        b = tex_warm::encode(warm_list);
+    }
+    if (!file_writers::write_whole(warm_list_path(), b.data(), b.size())) {
+        std::lock_guard lk(warm_list_mu);
+        warm_list_changed = true;   // (tried again at the next)
+    }
+}
+/// (texture_warm_step, RX_VK_TEX_WARM_LIST=1 or 2) The look by the list: the ripe noted slots it names made while they have
+/// their room, the others kept for later (1) or left to their draws (2); with 1, once no noted slot is left ripe, the kept
+/// ones while the 40% rule allows. One budget a frame, as the look without the list
+void warm_step_listed(int mode) {
+    warm_list_load_once();
+    const struct Looking {
+        Looking() { warm_looking = true; }
+        ~Looking() { warm_looking = false; }
+    } looking;
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t spent = 0;
+    bool any = false, more = true;
+    const auto make = [](const nvn_tex& t) {   // (as a draw's first look; marked, so that its first draw learns it)
+        ParLock lk;
+        const size_t had = textures.size();
+        Texture* tex = texture_get(&t, true);
+        const bool made = textures.size() != had;
+        if (made && tex) tex->warmed = true;
+        return made;
+    };
+    const auto goes_on = [&] {
+        spent = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        return tex_warm::goes_on(warm_frame_ns + spent, frame_upload_ns.load(std::memory_order_relaxed));
+    };
+    for (;;) {
+        std::pair<int, uint64_t> e;
+        {
+            std::lock_guard lk(warm_mu);
+            if (warm_pending.empty() || !tex_warm::ripe(warm_pending.front().second, frame_no)) break;
+            e = warm_pending.front();
+            warm_pending.pop_front();
+            warm_noted.erase(e.first);
+        }
+        nvn_tex t;
+        nvn_view v;
+        bool has_view = false;
+        if (!texture_of(e.first, &t, &v, &has_view) || !t.gpu) continue;   // (registered anew as nothing since, or let go)
+        any = true;
+        st_warm_looked++;
+        const uint64_t p = warm_place_of(t.d, t.L, t.gpu);
+        bool listed;
+        {
+            std::lock_guard lk(warm_list_mu);
+            listed = p && warm_list.count(p);
+        }
+        if (!listed) {
+            if (mode == 1 && warm_unlisted.size() < tex_warm::kMaxPending) warm_unlisted.push_back(e.first), st_list_unlisted++;
+            else st_list_left++;   // (made at its first draw, as without the list)
+        } else if (!tex_warm::listed_room(pool_pressed, total_bytes, warm_budget)) {
+            st_list_noroom++;      // (the same)
+        } else {
+            st_list_listed++;
+            st_warm_made += make(t);
+        }
+        if (!(more = goes_on())) break;
+    }
+    // (the slots the list does not name: only when no noted slot is left ripe, and while the 40% rule allows)
+    while (more && mode == 1 && !warm_unlisted.empty() &&
+           tex_warm::has_room(warm_known, warm_used, warm_allowed, total_bytes, warm_budget)) {
+        const int slot = warm_unlisted.front();
+        warm_unlisted.pop_front();
+        nvn_tex t;
+        nvn_view v;
+        bool has_view = false;
+        if (!texture_of(slot, &t, &v, &has_view) || !t.gpu) continue;
+        any = true;
+        st_warm_looked++;
+        st_warm_made += make(t);
+        more = goes_on();
+    }
+    warm_frame_ns += spent;
+    if (!any) return;
+    st_warm_ns += spent, st_warm_steps++;
+    static int64_t told;
+    if (st_warm_made - told >= 256) {
+        told = st_warm_made;
+        size_t listed;
+        {
+            std::lock_guard lk(warm_list_mu);
+            listed = warm_list.size();
+        }
+        logf("vk: textures made ahead by the list (RX_VK_TEX_WARM_LIST): %lld made of %lld looked up, in %lld submissions' "
+             "starts, %.0f ms in all; listed %lld made, %lld without room; not listed %lld kept for later (%zu waiting), %lld "
+             "left to their draws; %lld learnt, %zu in the list", (long long)st_warm_made, (long long)st_warm_looked,
+             (long long)st_warm_steps, st_warm_ns / 1e6, (long long)st_list_listed, (long long)st_list_noroom,
+             (long long)st_list_unlisted, warm_unlisted.size(), (long long)st_list_left,
+             (long long)st_list_learnt.load(std::memory_order_relaxed), listed);
+    }
+}
+} // namespace
+/// When the game made a BC or ASTC texture (any thread): its storage noted with the time, for warm_learn
+void texture_warm_born(const nvn_tex* t) {
+    if (!texture_warm_list_mode() || !t || !t->gpu || t->gpu >= (1ull << 39)) return;
+    int bw = 1, bh = 1;
+    if (nvn_block_size(t->d.format, &bw, &bh) <= 0 || bw <= 1) return;   // (block-compressed: what only the game's bytes fill)
+    const int64_t now = warm_now_ns();
+    std::lock_guard lk(warm_born_mu);
+    if (warm_born.size() < kBornMost || warm_born.count(t->gpu)) warm_born[t->gpu] = now;
+}
+/// Its release (any thread): forgotten
+void texture_warm_gone(const nvn_tex* t) {
+    if (!texture_warm_list_mode() || !t || !t->gpu) return;
+    std::lock_guard lk(warm_born_mu);
+    warm_born.erase(t->gpu);
+}
 /// At a submission's start, on the thread that records it, in its recording: when the frame before was light, the noted
 /// slots old enough are looked up as a draw's first look does (texture_get: made, and its bytes uploaded by this recording's
 /// upload command buffer), until the budget is taken. last_frame_work: the draws and dispatches of the frame before
 void texture_warm_step(int64_t last_frame_work) {
     if (warm_frame != frame_no) warm_frame = frame_no, warm_frame_ns = 0;
     if (!tex_warm::may_warm(texture_warm_on(), last_frame_work, frame_upload_ns.load(std::memory_order_relaxed), warm_frame_ns)) return;
+    if (const int mode = texture_warm_list_mode()) return warm_step_listed(mode);   // ((Triforce, 11-22, TEX-23) by the list)
     if (!tex_warm::has_room(warm_known, warm_used, warm_allowed, total_bytes, warm_budget)) return;
     const auto t0 = std::chrono::steady_clock::now();
     int64_t spent = 0;
@@ -3369,6 +4753,18 @@ uint32_t texture_epoch() {
 // game that reads it on the CPU gets them too. Not marked: a texture that had the CPU's texels before the GPU's (mixed
 // content), virtual pools, storage over 64 MB.
 void bake_note_written(Texture* t);   // (below: what the GPU baked, into the game's memory)
+// ((Triforce, 11-26, C36) bakescan.h: the textures bake_writeback_step can take (drawn by the GPU in one frame, their texels
+// not in the game's memory yet), listed where they become so: texture_written and the step's two lost copies; a destroyed
+// one leaves it in forget_gpu. The step walks this, not the whole cache. RX_VK_BAKE_SCAN=all: the whole cache and no list,
+// as before)
+bool bake_list_kept();   // (below: not with RX_VK_BAKE_WRITEBACK=0 or RX_VK_BAKE_SCAN=all, where nothing reads the list)
+namespace {   // (the same unnamed namespace forget_gpu's declaration of bake_forget is in, above)
+bakescan::List<Texture> bake_list;
+void bake_forget(Texture* tex) { bake_list.forget(tex); }
+// (every place that tells the list calls this: listed where the list is kept. A call and not a branch at the call, so that
+// texture_written's control flow, and with it its entry in the renderer's play profile (RX_VK_PGO), stays v0.8.4's)
+void bake_list_note(Texture* tex) { if (bake_list_kept()) bake_list.note(tex); }
+}  // namespace
 constexpr uint32_t kAuditMark = 0x6f555047;   // ("GPUo")
 bool audit_on() {
     static const bool on = getenv("RX_VK_AUDIT_GPU_ONLY") && atoi(getenv("RX_VK_AUDIT_GPU_ONLY")) != 0;
@@ -3694,6 +5090,7 @@ void texture_reupload_early() {
     }
 }
 Texture* texture_touch(Texture* tex, bool for_sampling) {
+    if (tex->freed_listed) reuse_drop(*tex);   // ((Triforce, 11-21, TEX-14) used again at its own address: its image is its own)
     tex->last_frame = frame_no;
     // ((Triforce) taken back after the game let go of it: the longest such gap, for texture_sweep's keep taken: tex_pressure.h)
     if (const uint64_t g = tex->let_go) tex->back_gap = tex_pressure::taken_back(tex->back_gap, frame_no - g);
@@ -4017,6 +5414,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
     {   // (an upload over 15 ms: what it was, 60 of them)
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - up0).count();
         static int slow_logged;
+        if (ms > 15.0) programs_slow_upload(ms, tex->width, tex->height, tex->nvn_format);   // ((Triforce) RX_VK_LOG_PROGRAM_LIFE=1)
         if (ms > 15.0 && slow_logged++ < 60) {
             uint64_t part = 0;
             if (partial) for (const auto& r : dirty) part += r.second - r.first;
@@ -4202,23 +5600,646 @@ VkImageView twin3d_view(Texture* tex, VkFormat f, uint32_t level0, uint32_t nlev
     return view;
 }
 
+// ---- ((Triforce, 11-24) Evil HD's texture pack, tex_pack.h) While Evil HD is on, a colour texture the pack has a file for is
+// sampled from an image of its own, twice each way, made from that file (an AI upscale of the texture, the pack's tool's): the
+// game's image and memory are as they were. ((Triforce, 11-28) The pack's PNGs are prepared once as BC7 files (tex_pack_bc7.h,
+// prepare_start: the first time Evil HD is on, on most of the cores, the foot of the screen saying how far), and none is used
+// before that is done, so they turn HD together. A texture's file is then read off the replay (kReaders threads); once it is
+// there the texture's views go stale (views_gone, destroy_gen) and its next sampled view (texture_view) makes the image: BC7 with
+// the file's levels, in the uploads of that recording, as the 3D twin above is. A texture the GPU writes, or one of another
+// shape, is never taken; which ones is the tier's, by the card, once a run; images go only past the emergency line
+// (texpack_pressure). RX_VK_TEX_PACK=0: no pack; RX_VK_TEX_PACK_LOG=1: each key looked
+// up, found or not (the lab's, to make a pack for a place). The folder: triforce_texpack in the game folder ----
+
+namespace texpack {
+// (whether the use is past the emergency line, texpack_pressure: no new image meanwhile)
+bool pressed = false;
+/// A pack file's picture as RGBA8 (false: not a picture this reads)
+bool decode_png(const std::string& bytes, std::vector<unsigned char>& rgba, int* w, int* h) {
+#ifdef _WIN32
+    return mods::decode_picture(bytes, 1 << 14, rgba, w, h);
+#else
+    int n = 0;
+    unsigned char* p = stbi_load_from_memory((const stbi_uc*)bytes.data(), (int)bytes.size(), w, h, &n, 4);
+    if (!p) return false;
+    rgba.assign(p, p + (size_t)*w * *h * 4);
+    stbi_image_free(p);
+    return true;
+#endif
+}
+#ifdef _WIN32
+constexpr char kSep = '\\';
+#else
+constexpr char kSep = '/';
+#endif
+// ((Triforce, 11-28) a texture's prepared file as read: its size, its levels (each BC7, level 0 first) one after another
+struct Decoded {
+    int w = 0, h = 0;
+    uint32_t levels = 0;
+    std::vector<unsigned char> data;
+};
+// ((Triforce, 11-25) his v0.8.0 stutter: every decoded file stayed in RAM for good (private 15.7 -> 28 GB, the PC 1.6 GB free).
+// Now a read file is held only until its image is made (take), or kKeepFrames when no look takes it; the readers wait while
+// kRamCap of them are held; the images made in one present stay under kMakeBudget of staging; and the views of the textures
+// whose file came go stale together every kFlipEvery presents, not at each file (each flip renews the descriptors))
+constexpr uint64_t kRamCap = 768ull << 20;
+constexpr uint64_t kMakeBudget = 192ull << 20;   // ((Triforce, 11-28) BC7: four times the textures of the RGBA8 96 MB)
+constexpr uint64_t kFlipEvery = 4;
+constexpr uint64_t kKeepFrames = 240;
+constexpr uint64_t kRetryFrames = 600;   // (a texture the emergency line turned away: asked again no sooner)
+constexpr int kReaders = 4;
+struct Held {
+    std::shared_ptr<Decoded> d;
+    uint64_t bytes = 0, frame = 0;   // (its RAM; the present it came at)
+};
+std::mutex mu;
+std::condition_variable cv;
+std::deque<uint64_t> queue;
+std::unordered_set<uint64_t> index, asked;   // (asked: being read or held in done; out of both once taken or let go)
+std::unordered_map<uint64_t, Held> done;
+std::vector<std::pair<Texture*, uint32_t>> waiting;   // (textures whose file is being read: their views go stale when it is)
+std::vector<std::pair<Texture*, uint32_t>> retry;     // (textures whose image waits for a later present's kMakeBudget)
+std::atomic<uint64_t> done_count{0}, done_bytes{0}, frame_no{0};
+uint64_t bytes = 0;   // (the pack's images' video memory; the replay thread's)
+uint64_t made_now = 0;   // (the staging of the images made in this present; the replay thread's)
+std::string folder;
+// ((Triforce, 11-28) the prepare: every pack file as BC7 in folder/bc7, once (tex_pack_bc7.h). No pack image is used before it
+// is done, so the textures turn HD together. tier: the textures it stands in for, by the card (-1 until the first look)
+std::atomic<bool> ready{false}, prepare_began{false};
+std::atomic<uint64_t> prep_total{0}, prep_done{0}, prep_made{0}, prep_failed{0};
+std::atomic<int64_t> ready_at_ns{0};
+std::atomic<int> tier{-1};
+std::string file_of(uint64_t k, const char* tail) {
+    char name[40];
+    std::snprintf(name, sizeof name, "%016llx%s", (unsigned long long)k, tail);
+    return folder + kSep + name;
+}
+std::string bc7_path(uint64_t k) {
+    char name[40];
+    std::snprintf(name, sizeof name, "bc7%c%016llx.bc7", kSep, (unsigned long long)k);
+    return folder + kSep + name;
+}
+bool read_all(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size > 0) {
+        out.resize((size_t)size);
+        if (fread(out.data(), 1, out.size(), f) != out.size()) out.clear();
+    }
+    fclose(f);
+    return !out.empty();
+}
+uint64_t file_size(const std::string& path) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(path, ec);
+    return ec ? 0 : (uint64_t)n;
+}
+/// A pack file's prepared BC7 file is there, whole, and of its PNG as it is now
+bool prepared(uint64_t k) {
+    namespace tb = tex_pack_bc7;
+    const std::string path = bc7_path(k);
+    const uint64_t n = file_size(path);
+    if (n < tb::kHeader) return false;
+    uint8_t head[tb::kHeader];
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    const bool got = fread(head, 1, sizeof head, f) == sizeof head;
+    fclose(f);
+    if (!got) return false;
+    uint32_t v[5];
+    std::memcpy(v, head, sizeof v);
+    tb::Header hd;
+    hd.w = v[2], hd.h = v[3], hd.levels = v[4];
+    std::memcpy(&hd.png_size, head + sizeof v, 8);
+    return v[0] == tb::kMagic && v[1] == tb::kVersion && hd.w && hd.h && hd.levels &&
+           tb::file_bytes(hd.w, hd.h, hd.levels) == n && hd.png_size == file_size(file_of(k, ".png"));
+}
+/// One pack file made BC7: its PNG, its own smaller levels (<key>_m1.png on: the texture's own level 0 as is, its halves made
+/// sharp, while each is half the one before), the rest halved down to 1 x 1, each level encoded; written beside, then renamed
+bool prepare_one(uint64_t k) {
+    namespace tb = tex_pack_bc7;
+    std::string bytes_in;
+    std::vector<unsigned char> rgba;
+    int w = 0, h = 0;
+    if (!read_all(file_of(k, ".png"), bytes_in) || !decode_png(bytes_in, rgba, &w, &h) || w <= 0 || h <= 0) return false;
+    const uint32_t levels = tb::full_levels((uint32_t)w, (uint32_t)h);
+    tb::Header hd;
+    hd.w = (uint32_t)w, hd.h = (uint32_t)h, hd.levels = levels, hd.png_size = (uint64_t)bytes_in.size();
+    std::vector<uint8_t> out((size_t)tb::file_bytes(hd.w, hd.h, levels));
+    tb::write_header(out.data(), hd);
+    size_t at = tb::kHeader;
+    std::vector<uint8_t> cur(rgba.begin(), rgba.end());
+    uint32_t cw = hd.w, ch = hd.h;
+    bool own = true;
+    for (uint32_t l = 0; l < levels; l++) {
+        if (l) {
+            uint32_t nw = 0, nh = 0;
+            std::vector<unsigned char> m;
+            int mw = 0, mh = 0;
+            char tail[16];
+            std::snprintf(tail, sizeof tail, "_m%u.png", l);
+            if (own && read_all(file_of(k, tail), bytes_in) && decode_png(bytes_in, m, &mw, &mh) &&
+                (uint32_t)mw == std::max(1u, cw / 2) && (uint32_t)mh == std::max(1u, ch / 2)) {
+                cur.assign(m.begin(), m.end()), nw = (uint32_t)mw, nh = (uint32_t)mh;
+            } else {
+                own = false;
+                cur = tb::half(cur, cw, ch, &nw, &nh);
+            }
+            cw = nw, ch = nh;
+        }
+        tb::encode(cur.data(), cw, ch, out.data() + at);
+        at += (size_t)tb::level_bytes(cw, ch);
+    }
+    const std::string path = bc7_path(k), part = path + ".part";
+    FILE* f = fopen(part.c_str(), "wb");
+    if (!f) return false;
+    const bool wrote = fwrite(out.data(), 1, out.size(), f) == out.size();
+    fclose(f);
+    std::error_code ec;
+    if (wrote) std::filesystem::rename(part, path, ec);
+    if (!wrote || ec) {
+        std::filesystem::remove(part, ec);
+        return false;
+    }
+    return true;
+}
+/// (texpack_tick, the first time Evil HD is on) Every pack file not prepared yet, on every core but four (two at least), below
+/// the game's threads; then ready
+void prepare_start() {
+    if (prepare_began.exchange(true)) return;
+    auto list = std::make_shared<std::vector<uint64_t>>(index.begin(), index.end());
+    prep_total = list->size();
+    std::error_code ec;
+    std::filesystem::create_directories(folder + kSep + "bc7", ec);
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n = hw > 6 ? hw - 4 : 2u;
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    auto left = std::make_shared<std::atomic<unsigned>>(n);
+    const auto t0 = std::chrono::steady_clock::now();
+    logf("vk: texture pack: preparing its %zu textures as BC7 (once: %s%cbc7) on %u threads", list->size(), folder.c_str(), kSep, n);
+    for (unsigned t = 0; t < n; t++)
+        std::thread([next, left, list, t0, n] {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            for (size_t i; (i = next->fetch_add(1)) < list->size();) {
+                const uint64_t k = (*list)[i];
+                if (!prepared(k)) {
+                    if (prepare_one(k)) prep_made.fetch_add(1);
+                    else {
+                        prep_failed.fetch_add(1);
+                        static std::atomic<int> told{0};
+                        if (told.fetch_add(1) < 8)
+                            logf("vk: texture pack: %016llx could not be prepared (its PNG unread or not a picture)", (unsigned long long)k);
+                    }
+                }
+                prep_done.fetch_add(1);
+            }
+            if (left->fetch_sub(1) == 1) {
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                logf("vk: texture pack: prepared: %llu made now, %llu there already, %llu failed, in %.1f s on %u threads: the pack's "
+                     "textures in use from here", (unsigned long long)prep_made.load(),
+                     (unsigned long long)(prep_total.load() - prep_made.load() - prep_failed.load()), (unsigned long long)prep_failed.load(), s, n);
+                ready_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                ready = true;
+            }
+        }).detach();
+}
+bool on() {
+    static const bool v = [] {
+        if (const char* e = getenv("RX_VK_TEX_PACK"); e && !strcmp(e, "0")) return false;
+        char buf[MAX_PATH * 2];
+        const DWORD n = game_module_path(buf, sizeof buf);
+        std::string dir = n && n < sizeof buf ? std::string(buf, n) : std::string();
+        const size_t slash = dir.find_last_of("\\/");
+        dir = slash == std::string::npos ? std::string(".") : dir.substr(0, slash);
+        folder = dir + kSep + "triforce_texpack";
+        {   // ((Triforce, 11-25) <key>.png, the 16 hex digits: std::filesystem, on Windows and Linux alike)
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                char* stop = nullptr;
+                const unsigned long long k = strtoull(name.c_str(), &stop, 16);
+                if (stop == name.c_str() + 16 && !strcmp(stop, ".png")) index.insert(k);
+            }
+        }
+        logf("vk: Evil HD texture pack: %zu textures in %s", index.size(), folder.c_str());
+        if (index.empty()) return false;
+        for (int r = 0; r < kReaders; r++)   // ((Triforce, 11-28) the prepared files, read as they are asked for)
+            std::thread([] {
+                for (;;) {
+                    uint64_t k;
+                    {
+                        std::unique_lock lk(mu);
+                        cv.wait(lk, [] { return !queue.empty() && done_bytes.load(std::memory_order_relaxed) < kRamCap; });
+                        k = queue.front();
+                        queue.pop_front();
+                    }
+                    auto d = std::make_shared<Decoded>();
+                    std::string bytes_in;
+                    tex_pack_bc7::Header hd;
+                    if (read_all(bc7_path(k), bytes_in) &&
+                        tex_pack_bc7::read_header((const uint8_t*)bytes_in.data(), bytes_in.size(), &hd)) {
+                        d->w = (int)hd.w, d->h = (int)hd.h, d->levels = hd.levels;
+                        d->data.assign(bytes_in.begin() + tex_pack_bc7::kHeader, bytes_in.end());
+                    }
+                    const uint64_t held = d->data.size();
+                    {
+                        std::lock_guard lk(mu);
+                        asked.insert(k);   // (held: not asked again; let go after kKeepFrames if no look takes it)
+                        Held& h = done[k];
+                        done_bytes -= h.bytes;
+                        h = {d, held, frame_no.load(std::memory_order_relaxed)};
+                        done_bytes += held;
+                    }
+                    done_count.fetch_add(1, std::memory_order_release);
+                }
+            }).detach();
+        return true;
+    }();
+    return v;
+}
+bool log_on() {
+    static const bool v = getenv("RX_VK_TEX_PACK_LOG") != nullptr;
+    return v;
+}
+/// (mu held) a decoded file let go: out of RAM, and asked again if a texture wants it later
+void let_go_locked(uint64_t k) {
+    asked.erase(k);
+    const auto it = done.find(k);
+    if (it == done.end()) return;
+    done_bytes -= it->second.bytes;
+    done.erase(it);
+    cv.notify_all();
+}
+/// The decoded file, out of the held ones: its image is made from it now (nullptr: not held, let go before)
+std::shared_ptr<Decoded> take(uint64_t k) {
+    std::lock_guard lk(mu);
+    const auto it = done.find(k);
+    if (it == done.end()) return nullptr;
+    std::shared_ptr<Decoded> d = std::move(it->second.d);
+    let_go_locked(k);
+    return d;
+}
+void let_go(uint64_t k) {
+    std::lock_guard lk(mu);
+    let_go_locked(k);
+}
+void ask(uint64_t k) {
+    std::lock_guard lk(mu);
+    if (!asked.insert(k).second) return;
+    queue.push_back(k);
+    cv.notify_all();
+}
+/// A texture wants its file: decoded (3) if it is held, else asked and waiting (2)
+void want(Texture* tex) {
+    tex->pack_state = 2;
+    ask(tex->pack_key);
+    std::lock_guard lk(mu);
+    if (done.count(tex->pack_key)) tex->pack_state = 3;
+    else waiting.push_back({tex, tex->id});
+}
+/// A decoded texture whose image waits for a later present (this one's kMakeBudget is spent)
+void later(Texture* tex) {
+    tex->pack_state = 2;
+    std::lock_guard lk(mu);
+    retry.push_back({tex, tex->id});
+}
+void forget(Texture* tex) {   // (a texture that goes while its file is decoded, or while its image waits)
+    std::lock_guard lk(mu);
+    for (auto* list : {&waiting, &retry})
+        for (size_t i = 0; i < list->size(); i++)
+            if ((*list)[i].first == tex) (*list)[i] = list->back(), list->pop_back(), i--;
+}
+/// (texture_frame) every kFlipEvery presents: the waiting textures whose file is decoded now and those put off to a later
+/// present go stale together, so their next look makes the pack's image; files no look took in kKeepFrames are let go
+void frame() {
+    const uint64_t f = frame_no.fetch_add(1, std::memory_order_relaxed) + 1;
+    made_now = 0;
+    if (f % kFlipEvery) return;
+    bool any = false;
+    std::lock_guard lk(mu);
+    for (const auto& r : retry)
+        if (r.first->id == r.second && r.first->pack_state == 2) {
+            r.first->pack_state = 3;
+            views_gone.went(r.first->id);
+            any = true;
+        }
+    retry.clear();
+    for (size_t i = 0; i < waiting.size(); i++) {
+        Texture* t = waiting[i].first;
+        if (t->id != waiting[i].second || !done.count(t->pack_key)) continue;
+        t->pack_state = 3;
+        views_gone.went(t->id);
+        any = true;
+        waiting[i] = waiting.back(), waiting.pop_back(), i--;
+    }
+    for (auto it = done.begin(); it != done.end();) {
+        if (f - it->second.frame > kKeepFrames) {
+            done_bytes -= it->second.bytes;
+            asked.erase(it->first);
+            it = done.erase(it);
+            cv.notify_all();
+        } else
+            ++it;
+    }
+    if (any) destroy_gen++;
+}
+bool srgb(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+        return true;
+    default:
+        return f >= VK_FORMAT_ASTC_4x4_SRGB_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && ((f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & 1);
+    }
+}
+}  // namespace texpack
+
+/// The pack's view of a texture sampled flat (type 2D, one layer) while Evil HD is on: the game's levels from level0, nlevels
+/// of them, as the image twice its size has them (its level L is the game's L - 1: one level more on top). VK_NULL_HANDLE:
+/// the game's own view (no file for it, not read yet, another shape, the GPU writes it, not its tier, the pack not prepared yet)
+/// ((Triforce, 11-28) BC7 from the prepared file (tex_pack_bc7.h), its levels as the file has them: no blit, no budget share.
+/// Which textures is the tier's, decided once by the card; only the emergency line (texpack_pressure) lets images go)
+VkImageView pack_view(Texture* tex, VkFormat f, uint32_t level0, uint32_t nlevels, const VkComponentMapping& cm, VkFormat* format_out) {
+    namespace tb = tex_pack_bc7;
+    if (tex->pack_state == 1 || !texpack::on() || !texpack::ready.load(std::memory_order_acquire)) return VK_NULL_HANDLE;
+    const int tier = texpack::tier.load(std::memory_order_relaxed);
+    if (tier < 0) return VK_NULL_HANDLE;   // (the card not known yet)
+    const uint32_t fw = tex->width << tex->skip, fh = tex->height << tex->skip;
+    if (tex->type != VK_IMAGE_TYPE_2D || tex->layers != 1 || tex->cube || tex->sparse || tex->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        tex->samples != VK_SAMPLE_COUNT_1_BIT || !tex_pack::wanted(true, 1, true, fw, fh) || !tb::tier_wants((tb::Tier)tier, fw, fh)) {
+        tex->pack_state = 1;   // (never one the pack stands in for)
+        return VK_NULL_HANDLE;
+    }
+    if (tex->gpu_written || tex->first_render_frame || !tex->uploaded) return VK_NULL_HANDLE;   // (not now)
+    if (tex->pack_state == 0) {   // (its key, once: the first bytes of its level 0 in the game's memory)
+        std::vector<uint8_t> scratch;
+        const uint64_t n = std::min<uint64_t>(tex->guest_size, tex_pack::kHashBytes);
+        const uint8_t* b = n ? guest_bytes(tex->gpu, n, scratch) : nullptr;
+        tex->pack_key = b ? tex_pack::key(b, (size_t)n, fw, fh) : 0;
+        const bool have = b && texpack::index.count(tex->pack_key);
+        if (texpack::log_on()) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 6000)
+                logf("vk: texture pack: key %016llx %ux%u NVN %#x %s", (unsigned long long)tex->pack_key, fw, fh, tex->nvn_format,
+                     have ? "in the pack" : "not in the pack");
+        }
+        if (!have) {
+            tex->pack_state = 1;
+            return VK_NULL_HANDLE;
+        }
+        texpack::want(tex);
+    }
+    // (4: let go at the emergency line, its file too: asked again once the use is back under it)
+    const uint32_t w = fw * tex_pack::kScale, h = fh * tex_pack::kScale;
+    uint32_t levels = 1;
+    while (levels < tex->levels + tex->skip + 1 && (std::max(w, h) >> levels)) levels++;
+    uint64_t need = 0;
+    for (uint32_t l = 0; l < levels; l++) need += tb::level_bytes(std::max(1u, w >> l), std::max(1u, h >> l));
+    if (tex->pack_state == 4 && texpack::frame_no.load(std::memory_order_relaxed) >= tex->pack_retry_at && !texpack::pressed)
+        texpack::want(tex);
+    if (tex->pack_state != 3) return VK_NULL_HANDLE;
+    if (!tex->hd) {
+        if (texpack::pressed) {   // (the emergency line: no new image while the use is past it)
+            texpack::let_go(tex->pack_key);
+            tex->pack_state = 4, tex->pack_retry_at = texpack::frame_no.load(std::memory_order_relaxed) + texpack::kRetryFrames;
+            return VK_NULL_HANDLE;
+        }
+        if (texpack::made_now && texpack::made_now + need > texpack::kMakeBudget) {   // (the next presents': no spike)
+            texpack::later(tex);
+            return VK_NULL_HANDLE;
+        }
+        const auto d = texpack::take(tex->pack_key);
+        if (!d) {   // (let go before a look took it: read again)
+            texpack::want(tex);
+            return VK_NULL_HANDLE;
+        }
+        if (d->w != (int)w || d->h != (int)h || d->levels < levels) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1) < 16)
+                logf("vk: texture pack: %016llx is %dx%d with %u levels, not twice %ux%u with %u: the game's own (its prepared file "
+                     "missing or another's)", (unsigned long long)tex->pack_key, d->w, d->h, d->levels, fw, fh, levels);
+            tex->pack_state = 1;
+            return VK_NULL_HANDLE;
+        }
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_BC7_UNORM_BLOCK;
+        ci.extent = {w, h, 1}, ci.mipLevels = levels, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // (seen as sRGB where the game's view is)
+        const Staging s = staging(need + 256, 256);
+        if (!s.buffer || !create_image(ci, tex->hd, tex->hd_alloc, false, false, false)) {
+            tex->hd = VK_NULL_HANDLE, tex->hd_alloc = nullptr;
+            return VK_NULL_HANDLE;
+        }
+        std::vector<VkBufferImageCopy> regions;
+        std::memcpy(s.data, d->data.data(), (size_t)need);   // (the file's levels one after another, as the copies read them)
+        {
+            uint64_t at = 0;
+            for (uint32_t l = 0; l < levels; l++) {
+                const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l);
+                VkBufferImageCopy r{};
+                r.bufferOffset = s.offset + at;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+                r.imageExtent = {lw, lh, 1};
+                regions.push_back(r);
+                at += tb::level_bytes(lw, lh);
+            }
+            flush_mapped_range(s.allocation, s.offset, at);
+        }
+        {   // (its first layout change in queue order for a parallel replay's worker, as the 3D twin's)
+            InitRedirect redirect;
+            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = tex->hd;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1, di.pImageMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(upload_cmd(), &di);
+        }
+        VkCommandBuffer cmd = upload_cmd();
+        vkCmdCopyBufferToImage(cmd, s.buffer, tex->hd, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
+        full_barrier(cmd, "barrier (Evil HD's texture pack: made)");
+        tex->hd_levels = levels, tex->hd_bytes = need;
+        texpack::bytes += need;
+        texpack::made_now += need;
+        static std::atomic<int> made{0};
+        const int m = made.fetch_add(1) + 1;
+        if (m <= 8 || !(m & (m - 1)))
+            logf("vk: texture pack: %d made so far (%016llx, %ux%u BC7 from %ux%u; %llu MB in all; read files held %llu MB)", m,
+                 (unsigned long long)tex->pack_key, w, h, fw, fh, (unsigned long long)(texpack::bytes >> 20),
+                 (unsigned long long)(texpack::done_bytes.load(std::memory_order_relaxed) >> 20));
+    }
+    // (the game's level L is the pack's L + 1: the pack's level0 = the game's image level + its skip, one level more on top)
+    const uint32_t l0 = std::min(level0 + tex->skip, tex->hd_levels - 1);
+    const uint32_t nl = std::clamp<uint32_t>(nlevels + 1, 1, tex->hd_levels - l0);
+    const VkFormat hf = texpack::srgb(f) ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    uint64_t key = mix((uint64_t)hf, (uint64_t)l0 << 32 | nl);
+    key = mix(key, (uint64_t)cm.r << 24 | (uint64_t)cm.g << 16 | (uint64_t)cm.b << 8 | cm.a);
+    if (format_out) *format_out = hf;
+    const auto it = tex->hd_views.find(key);
+    if (it != tex->hd_views.end()) return it->second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = tex->hd, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = hf, vi.components = cm;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, l0, nl, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(dev.device, &vi, nullptr, &view) != VK_SUCCESS) view = VK_NULL_HANDLE;
+    tex->hd_views[key] = view;
+    return view;
+}
+void texpack_gone(Texture& tex) {
+    if (tex.pack_state == 2) texpack::forget(&tex);
+    if (!tex.hd) return;
+    Dead t{tex.last_value, tex.hd, tex.hd_alloc, {}, {}};
+    for (auto& kv : tex.hd_views)
+        if (kv.second) t.views.push_back(kv.second);
+    dead.push_back(std::move(t));
+    texpack::bytes -= std::min(texpack::bytes, (uint64_t)tex.hd_bytes);
+    tex.hd = VK_NULL_HANDLE, tex.hd_alloc = nullptr, tex.hd_views.clear();
+}
+/// ((Triforce, 11-27/28) texture_frame's, each look with the driver's count. 11-27: a player's RX 6800 XT (16 GB) ran Castle Town at
+/// ~30 fps with the pack's RGBA8 images (up to 3 GB) outside the textures' budget, and an RTX 3060 Ti (8 GB) lost its device; so
+/// the pack had a share and gave way at 75%, then 88%. The owner, 11-28: "A texture pack should just reduce fps and have all the
+/// textures showing instead of popping in random textures as hd ... its not even constant". So the pack is BC7 (a quarter of the
+/// memory) and which textures it stands in for is decided once a run by what the driver allows (tex_pack_bc7.h tier_for: at
+/// Hyrule Field 4.7 GB for all, 2.7 GB without those of 1024 or more), the same textures every time. Its images are let go only
+/// at the emergency line, 95% of what the driver allows (RX_VK_TEX_PACK_LINE=<pct>, 20 to 98), the least recently used, down to 2%
+/// under it, before the device runs short; none is made while the use is past it
+void texpack_pressure(bool known, uint64_t pressure, uint64_t allowed, uint64_t /*live_pct*/) {
+    namespace tb = tex_pack_bc7;
+    if (!texpack::on() || !known || !allowed) return;
+    if (texpack::tier.load(std::memory_order_relaxed) < 0) {   // (once: the card's tier, or the lab's)
+        static const int env = tb::tier_env(getenv("RX_VK_TEX_PACK_TIER"));
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(dev.physical, VK_FORMAT_BC7_UNORM_BLOCK, &fp);
+        const bool bc7 = dev.features.textureCompressionBC && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+        uint64_t heap = 0;   // (the card's own memory: the same every run)
+        for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++)
+            if (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max(heap, (uint64_t)dev.memory.memoryHeaps[h].size);
+        const tb::Tier t = !bc7 ? tb::kNone : env >= 0 ? (tb::Tier)env : tb::tier_for(heap >> 20);
+        texpack::tier = (int)t;
+        logf("vk: texture pack: a card of %llu MB (%llu MB allowed now): it stands in for %s%s (RX_VK_TEX_PACK_TIER=0-3)",
+             (unsigned long long)(heap >> 20), (unsigned long long)(allowed >> 20), tb::tier_name(t),
+             !bc7 ? "; this GPU samples no BC7" : env >= 0 ? ", by RX_VK_TEX_PACK_TIER" : "");
+    }
+    static const uint64_t pct = getenv("RX_VK_TEX_PACK_LINE") ? (uint64_t)std::clamp(atoi(getenv("RX_VK_TEX_PACK_LINE")), 20, 98) : 95;
+    const uint64_t line = allowed / 100 * pct;
+    texpack::pressed = pressure > line;
+    if (!texpack::pressed || !texpack::bytes) return;
+    const uint64_t want = pressure - line + allowed / 50;
+    std::vector<Texture*> held;
+    for (auto& kv : textures)
+        if (kv.second && kv.second->hd) held.push_back(&*kv.second);
+    std::sort(held.begin(), held.end(), [](const Texture* a, const Texture* b) { return a->last_frame < b->last_frame; });
+    uint64_t freed = 0;
+    int n = 0;
+    const uint64_t now = texpack::frame_no.load(std::memory_order_relaxed);
+    for (Texture* t : held) {
+        if (freed >= want) break;
+        freed += t->hd_bytes;
+        views_gone.went(t->id);
+        texpack_gone(*t);
+        texpack::let_go(t->pack_key);   // (its read file not held in RAM meanwhile)
+        t->pack_state = 4, t->pack_retry_at = now + texpack::kRetryFrames;
+        n++;
+    }
+    if (!n) return;
+    destroy_gen++;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+        logf("vk: texture pack: VRAM past %llu%% of what the driver allows (%llu of %llu MB), the emergency line: %d of its images let "
+             "go, %llu MB (the least recently used; %llu MB of them now)", (unsigned long long)pct, (unsigned long long)(pressure >> 20),
+             (unsigned long long)(allowed >> 20), n, (unsigned long long)(freed >> 20), (unsigned long long)(texpack::bytes >> 20));
+}
+/// ((Triforce, 11-28) the foot-of-screen line while the pack is prepared (vk_menu.cpp shows it): true with the text while the
+/// prepare runs with files to make, and for 4 s after it ended
+bool texpack_prepare_text(char* out, size_t cap) {
+    if (!texpack::prepare_began.load(std::memory_order_relaxed)) return false;
+    const uint64_t total = texpack::prep_total.load(), done_n = texpack::prep_done.load(), made = texpack::prep_made.load();
+    if (!texpack::ready.load(std::memory_order_acquire)) {
+        if (!made && done_n < total / 20) return false;   // (still checking the files there: nothing said yet)
+        std::snprintf(out, cap, "Evil HD: preparing HD textures (once) %llu%%",
+                      (unsigned long long)(total ? done_n * 100 / total : 100));
+        return true;
+    }
+    if (!made) return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - texpack::ready_at_ns.load() > 4000000000LL) return false;
+    std::snprintf(out, cap, "Evil HD: HD textures ready");
+    return true;
+}
+/// (texture_frame) decoded files' textures, and Evil HD turned (F2, the row): the views that had the game's or the pack's
+/// image go stale, so the next look takes the other
+void texpack_tick() {
+    if (!texpack::on()) return;
+    texpack::frame();
+    static int was = -1;
+    const int now = evil_hd_now();
+    if (now) texpack::prepare_start();   // ((Triforce, 11-28) once: the pack as BC7 (a few minutes the first time, then none))
+    if (now && texpack::ready.load(std::memory_order_acquire) && texpack::frame_no.load(std::memory_order_relaxed) % 1200 == 0) {
+        // (every 1,200 presents while it is in use, 40 lines: the textures it stands in for and those waiting, by state)
+        static int told = 0;
+        if (told < 40) {
+            int st[5] = {}, hd = 0;
+            for (auto& kv : textures)
+                if (kv.second) st[std::min<int>(kv.second->pack_state, 4)]++, hd += kv.second->hd != VK_NULL_HANDLE;
+            told++;
+            logf("vk: texture pack: %d textures drawn from it (%llu MB), %d being read, %d read and waiting for their image, %d let "
+                 "go at the emergency line; %d not its, %d not looked at yet", hd, (unsigned long long)(texpack::bytes >> 20), st[2],
+                 st[3] - hd > 0 ? st[3] - hd : 0, st[4], st[1], st[0]);
+        }
+    }
+    {   // (prepared: every texture looks again, so the pack's turn HD together)
+        static bool was_ready = false;
+        if (!was_ready && texpack::ready.load(std::memory_order_acquire)) {
+            was_ready = true;
+            for (auto& kv : textures)
+                if (kv.second && kv.second->pack_state != 1) views_gone.went(kv.second->id);
+            destroy_gen++;
+        }
+    }
+    if (was >= 0 && now != was) {
+        bool any = false;
+        const uint64_t before = texpack::bytes;
+        for (auto& kv : textures) {
+            if (!kv.second || !(kv.second->hd || kv.second->pack_state == 3)) continue;
+            views_gone.went(kv.second->id), any = true;
+            // ((Triforce, 11-25) off: the pack's images go, their video memory with them; on again, each is decoded again)
+            if (!now && kv.second->hd) texpack_gone(*kv.second), kv.second->pack_state = 3;
+        }
+        if (!now && before) logf("vk: texture pack: Evil HD off: its %llu MB of video memory let go", (unsigned long long)(before >> 20));
+        if (any) destroy_gen++;
+    }
+    was = now;
+}
+
 VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkImageViewType type, ViewUse use,
                          VkFormat* format_out, VkFormat force_format) {
     if (!tex) return VK_NULL_HANDLE;
     const int nf = view_nvn_format(t, v);
-    VkFormat f = vk_format(nf).format;
-    int from = 0;
-    f = widened(f, &from);
+    VkFormat f = view_format_of(tex->format, tex->astc, nf);
     const bool depth = is_depth_format(tex->format);
-    if (depth || f == VK_FORMAT_UNDEFINED) f = tex->format;
-    if (tex->astc) f = (nf >= 0x87 && nf <= 0x94) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     if (tex->bc) {
         if (use != ViewUse::Sample) return VK_NULL_HANDLE;
-        // (Triforce: an image kept as BC1 by its own pair of formats, tex_bc1.h)
-        f = (VkFormat)tex_bc1::view_format(tex->bc1, f == VK_FORMAT_R8G8B8A8_SRGB);
+        // (Triforce: an image kept as BC1 by its own pair of formats, tex_bc1.h; one kept as BC7 by BC7's, RX_VK_ASTC_BC7)
+        const bool srgb = f == VK_FORMAT_R8G8B8A8_SRGB;
+        if (!tex->bc1 && linear_twin(tex->format) == VK_FORMAT_BC7_UNORM_BLOCK)
+            f = srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+        else
+            f = (VkFormat)tex_bc1::view_format(tex->bc1, srgb);
     }
-    if (use == ViewUse::Storage) f = force_format != VK_FORMAT_UNDEFINED ? force_format : storage_view_format(f);
-    if (use == ViewUse::Attachment && (is_astc(f) || is_bc(f))) return VK_NULL_HANDLE;
+    f = view_format_for(f, use, force_format);
+    if (f == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
     const uint32_t vl = view_level(v);
     uint32_t level0 = image_level(tex, vl);
     uint32_t nlevels = v && v->set_levels && v->nlevels ? (vl + v->nlevels > tex->skip ? vl + v->nlevels - tex->skip - level0 : 1)
@@ -4297,6 +6318,10 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
         unsigned sw[4] = {d.swizzle_r, d.swizzle_g, d.swizzle_b, d.swizzle_a};
         if (v && v->set_swizzle)
             for (int i = 0; i < 4; i++) sw[i] = v->swz[i];
+        // ((11-28) lab: RX_VK_BC4_SWZ=abcd, NVN swizzle digits (0 zero, 1 one, 2-5 RGBA) for every BC4 view)
+        if (static const char* o = getenv("RX_VK_BC4_SWZ"); o && strlen(o) >= 4 &&
+            (nf == NVN_FORMAT_RGTC1_UNORM || nf == NVN_FORMAT_RGTC1_SNORM))
+            for (int i = 0; i < 4; i++) sw[i] = (unsigned)(o[i] - '0');
         // (X formats read alpha as one)
         switch (nf) {
         case NVN_FORMAT_RGBX8: case NVN_FORMAT_RGBX8SN: case NVN_FORMAT_RGBX8UI: case NVN_FORMAT_RGBX8I:
@@ -4313,7 +6338,7 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
         cm = {component(sw[0]), component(sw[1]), component(sw[2]), component(sw[3])};
         static const bool log_swizzle = getenv("RX_VK_LOG_SWIZZLE") != nullptr;   // (hookshot: RGB9E5 and R11G11B10 views)
         static int swizzle_logged;
-        if (log_swizzle && nf == NVN_FORMAT_RGB9E5F && swizzle_logged++ < 12)
+        if (log_swizzle && (nf == NVN_FORMAT_RGB9E5F || nf == NVN_FORMAT_RGTC1_UNORM || nf == NVN_FORMAT_RGTC1_SNORM) && swizzle_logged++ < 40)
             logf("vk: sampled view of #%u NVN %#x as vk %d: swizzle %u %u %u %u (descriptor %u %u %u %u, view %d)", tex->id,
                  nf, (int)f, sw[0], sw[1], sw[2], sw[3], d.swizzle_r, d.swizzle_g, d.swizzle_b, d.swizzle_a,
                  v && v->set_swizzle ? 1 : 0);
@@ -4322,28 +6347,130 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
         if (format_out) *format_out = f;
         return twin3d_view(tex, f, level0, nlevels, (uint32_t)twin_layer, cm);
     }
+    // ((Triforce, 11-24) Evil HD's texture pack: a flat colour texture it has an upscale of, from that one's image)
+    if (use == ViewUse::Sample && type == VK_IMAGE_VIEW_TYPE_2D && nlayers == 1 && evil_hd_now())
+        if (const VkImageView hv = pack_view(tex, f, level0, nlevels, cm, format_out)) return hv;
     uint64_t key = mix((uint64_t)use, (uint64_t)type);
     key = mix(key, (uint64_t)f << 32 | aspect);
     key = mix(key, (uint64_t)level0 << 48 | (uint64_t)nlevels << 32 | (uint64_t)layer0 << 16 | nlayers);
     key = mix(key, (uint64_t)cm.r << 24 | (uint64_t)cm.g << 16 | (uint64_t)cm.b << 8 | cm.a);
     if (format_out) *format_out = f;
-    auto it = tex->views.find(key);
-    if (it != tex->views.end()) return it->second;
     const VkImageUsageFlags usage = use == ViewUse::Sample ? VK_IMAGE_USAGE_SAMPLED_BIT
                                   : use == ViewUse::Storage ? VK_IMAGE_USAGE_STORAGE_BIT
                                   : depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                           : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    const VkImageView view = make_view(tex, type, f, aspect, level0, nlevels, layer0, nlayers, cm, usage);
-    if (!view) {
-        static int logged;
-        if (logged++ < 16)
-            logf("vk: view of texture %#llx (%ux%u, vk %d, usage %#x) as vk %d type %d usage %#x "
-                 "levels %u+%u layers %u+%u not made",
-                 (unsigned long long)tex->gpu, tex->width, tex->height, (int)tex->format, tex->usage,
-                 (int)f, (int)type, usage, level0, nlevels, layer0, nlayers);
+    return cached_image_view(tex, key, [&](VkResult* result) {
+        const VkImageView view = make_view(tex, type, f, aspect, level0, nlevels, layer0, nlayers, cm, usage, result);
+        if (!view) {
+            static int logged;
+            if (logged++ < 16)
+                logf("vk: view of texture %#llx (%ux%u, vk %d, usage %#x) as vk %d type %d usage %#x "
+                     "levels %u+%u layers %u+%u not made (VkResult %d)",
+                     (unsigned long long)tex->gpu, tex->width, tex->height, (int)tex->format, tex->usage,
+                     (int)f, (int)type, usage, level0, nlevels, layer0, nlayers, (int)*result);
+        }
+        return view;
+    });
+}
+
+TextureAttachment texture_attachment(Texture* tex, const nvn_tex* t, const nvn_view* v) {
+    TextureAttachment out;
+    if (!tex) return out;
+    if (tex->type != VK_IMAGE_TYPE_3D || !is_bc(tex->format) || tex->bc || bc3d_way() != 2) {
+        out.view = texture_view(tex, t, v, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Attachment, &out.format);
+        return out;
     }
-    tex->views[key] = view;
-    return view;
+    // (the view's format, as texture_view finds an attachment's: one texel of it a block of the image, or none)
+    const int nf = view_nvn_format(t, v);
+    int from = 0, bw = 1, bh = 1;
+    const VkFormat format = widened(vk_format(nf).format, &from);
+    int bytes = nvn_block_size(nf, &bw, &bh);
+    if (from) bytes = from * 4 / 3;
+    if (format == VK_FORMAT_UNDEFINED || is_bc(format) || is_astc(format) || is_depth_format(format) || bw != 1 || bh != 1 ||
+        bytes != tex->bpb || !(format_props(format).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+        return out;
+    const uint32_t level = image_level(tex, view_level(v));
+    const uint32_t depth = std::max(1u, tex->depth >> level);
+    const uint32_t slice = std::min(view_layer(v), depth - 1);
+    const uint64_t key = mix(mix(0xbc3d, (uint64_t)format), (uint64_t)level << 32 | slice);
+    auto attachment = std::find_if(tex->block_attachments.begin(), tex->block_attachments.end(),
+                                   [&](const Texture::BlockAttachment& a) { return a.level == level && a.format == format; });
+    if (attachment == tex->block_attachments.end()) {
+        if (tex->view_failed_frame == frame_no) return out;
+        // (a level's blocks: each level rounds up to its own extent in blocks, so each has an image of its own)
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        ci.imageType = VK_IMAGE_TYPE_3D;
+        ci.format = format;
+        ci.extent = {(std::max(1u, tex->width >> level) + 3) / 4, (std::max(1u, tex->height >> level) + 3) / 4, depth};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        Texture::BlockAttachment made{VK_NULL_HANDLE, nullptr, format, level};
+        if (!create_image(ci, made.image, made.allocation)) {
+            tex->view_failed_frame = frame_no;   // (asked for again in the next present, as a view refused for want of memory)
+            return out;
+        }
+        try {
+            tex->block_attachments.push_back(made);
+        } catch (const std::exception&) {
+            destroy_image(made.image, made.allocation);
+            tex->view_failed_frame = frame_no;
+            return out;
+        }
+        attachment = std::prev(tex->block_attachments.end());
+        const uint64_t made_bytes = allocation_size(made.allocation);
+        tex->pad += made_bytes;   // (counted with its texture, and given back with it: destroy_later)
+        total_bytes += made_bytes;
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: 3D BC texture #%u %#llx %ux%ux%u level %u: drawn into through a block attachment of its own, %ux%ux%u vk %d "
+                 "(bc3d_way)", tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->depth, level, ci.extent.width,
+                 ci.extent.height, ci.extent.depth, (int)format);
+        InitRedirect redirect;   // (a parallel replay's worker: its first layout change in queue order, as a new image's)
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = made.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(upload_cmd(), &di);
+    }
+    const VkImage blocks = attachment->image;
+    out.view = cached_image_view(tex, key, [&](VkResult* result) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = blocks;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;   // (a slice of the 3D image: 2D_ARRAY_COMPATIBLE, the slice as its layer)
+        vi.format = format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, slice, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        *result = vkCreateImageView(dev.device, &vi, nullptr, &view);
+        return *result == VK_SUCCESS ? view : VK_NULL_HANDLE;
+    });
+    if (!out.view) return out;
+    out.format = format;
+    out.blocks = blocks;
+    return out;
+}
+
+void copy_block_attachment(VkCommandBuffer cmd, const Texture& tex, VkImage blocks, uint32_t level, uint32_t slice,
+                           bool to_attachment) {
+    const uint32_t width = std::max(1u, tex.width >> level), height = std::max(1u, tex.height >> level);
+    const VkImageSubresourceLayers compressed{VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+    const VkImageSubresourceLayers raw{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkOffset3D offset{0, 0, (int32_t)std::min(slice, std::max(1u, tex.depth >> level) - 1)};
+    // (Vulkan takes the extent in the source's texels: the BC image's own, or blocks, the attachment's texels)
+    const VkImageCopy region{to_attachment ? compressed : raw, offset, to_attachment ? raw : compressed, offset,
+                             to_attachment ? VkExtent3D{width, height, 1} : VkExtent3D{(width + 3) / 4, (height + 3) / 4, 1}};
+    vkCmdCopyImage(cmd, to_attachment ? tex.image : blocks, VK_IMAGE_LAYOUT_GENERAL, to_attachment ? blocks : tex.image,
+                   VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 }
 
 bool texture_bc1_to_bc3(Texture* tex, const char* why) {
@@ -4386,9 +6513,12 @@ bool texture_copy_into_bc(VkCommandBuffer cmd, Texture* src, uint32_t src_level,
             return false;
         }
     }
+    // (the blocks are copied in with the region's extent: whole 4x4 blocks, or reaching the level's edge. A region of
+    // another size, from an ASTC 6x6 or 10x10 source, is left to the copy's other paths)
+    if (!dst->bc_resized && (((w & 3) && dx + w != ow) || ((h & 3) && dy + h != oh))) return false;
     if (!bc_scratch_layout(cmd, dst->bc_resized)) return false;
-    for (uint32_t l0 = 0; l0 < layers; l0 += kBcLayers) {
-        const uint32_t n = std::min(kBcLayers, layers - l0);
+    for (uint32_t l0 = 0; l0 < layers; l0 += bc_scratch_layers()) {   // ((Triforce, 11-21, TEX-10) what the scratch holds at once)
+        const uint32_t n = std::min(bc_scratch_layers(), layers - l0);
         full_barrier(cmd);
         const VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, src_level, src_layer + l0, n}, {sx, sy, 0},
                              {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0}, {w, h, 1}};
@@ -4416,6 +6546,9 @@ namespace {
 constexpr uint64_t kFlushMax = 16ull << 20;   // (the small ones: render targets that size and more are not)
 std::mutex vw_mu;
 std::map<uint64_t, uint64_t> vw;   // (storage start -> end of the GPU-written textures of virtual pools that may be flushed)
+// ((Triforce, 11-22, the performance audit's THREAD-25, after Source A's) every page a texture listed in vw ever had its storage
+// in, set before the entry and under vw_mu, read with no lock: page_marks.h, texture_gpu_written_marked)
+PageMarks vw_marks;
 bool flushable(const Texture& t) {
     if (!t.guest_size || t.guest_size > kFlushMax || t.astc || t.bc || t.sparse || t.skip ||
         t.samples != VK_SAMPLE_COUNT_1_BIT || t.aspect != VK_IMAGE_ASPECT_COLOR_BIT || t.bpb <= 0 || !t.image ||
@@ -4429,6 +6562,7 @@ void vw_note(Texture& t) {
     static const bool off = getenv("RX_VK_NO_VMAP_FLUSH") != nullptr;
     if (off || t.vw_listed || !flushable(t)) return;
     std::lock_guard lk(vw_mu);
+    vw_marks.mark(t.gpu, t.gpu + t.guest_size);   // ((Triforce, THREAD-25) before the entry: a reader with no mark finds no entry)
     uint64_t& end = vw[t.gpu];
     end = std::max(end, t.gpu + t.guest_size);
     t.vw_listed = true;
@@ -4448,7 +6582,18 @@ void vw_forget(const Texture& t) {   // (the entry goes; other listed textures a
 VkCommandPool rb_pool = VK_NULL_HANDLE;
 VkCommandBuffer rb_cmd = VK_NULL_HANDLE;
 VkFence rb_fence = VK_NULL_HANDLE;
+// ((Triforce) a read-back whose wait timed out: still on the GPU, its command buffer and fence in use until rb_fence signals.
+// Begun again all the same, the pool was reset under a command buffer the GPU was still running. rb_lost: a wait failed
+// otherwise, the device lost: no read-back from then on, and none waited for)
+bool rb_pending = false, rb_lost = false;
 bool readback_begin() {
+    if (rb_lost) return false;
+    if (rb_pending) {
+        const VkResult r = vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 0);
+        if (r == VK_TIMEOUT) return false;
+        rb_pending = false, rb_lost = r != VK_SUCCESS;
+        if (rb_lost) return false;
+    }
     if (!rb_pool) {
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex = dev.queue_family;
@@ -4460,8 +6605,12 @@ bool readback_begin() {
         ai.commandBufferCount = 1;
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkAllocateCommandBuffers(dev.device, &ai, &rb_cmd) != VK_SUCCESS ||
-            vkCreateFence(dev.device, &fi, nullptr, &rb_fence) != VK_SUCCESS)
+            vkCreateFence(dev.device, &fi, nullptr, &rb_fence) != VK_SUCCESS) {
+            // (made again next time, not used half made: a null rb_cmd or rb_fence with rb_pool set)
+            vkDestroyCommandPool(dev.device, rb_pool, nullptr);
+            rb_pool = VK_NULL_HANDLE, rb_cmd = VK_NULL_HANDLE, rb_fence = VK_NULL_HANDLE;
             return false;
+        }
     }
     vkResetCommandPool(dev.device, rb_pool, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -4490,7 +6639,9 @@ bool readback_submit_wait() {
         queue_flush_locked();
         if (vkQueueSubmit2(dev.queue, 1, &si, rb_fence) != VK_SUCCESS) return false;
     }
-    return vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+    const VkResult r = vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 5000000000ull);
+    rb_pending = r == VK_TIMEOUT, rb_lost = r != VK_SUCCESS && r != VK_TIMEOUT;
+    return r == VK_SUCCESS;
 }
 /// A texture's write-back: its image's levels and layers read back, swizzled as the storage lays them out, and written into
 /// its memory within [clip_lo, clip_hi). The GPU half (flush_record) goes into rb_cmd, the CPU half (flush_finish) runs once
@@ -4506,6 +6657,7 @@ struct Flush {
     VmaAllocation alloc = nullptr;
     void* map = nullptr;
     bool ok = false;
+    bool busy = false;         // ((Triforce) not written back: a read-back is still on the GPU (rb_pending), to be tried again later)
     bool ignore_cpu = false;   // (RX_VK_AUDIT_GPU_ONLY's marks are writes of this process: they do not keep the texels out)
 };
 // (cached host memory, which the CPU reads: the sequential-write kind is write-combined, or VRAM behind the BAR, and every read
@@ -4633,10 +6785,22 @@ bool flush_finish(Flush& f, bool gpu_ok) {
     if (f.buf) destroy_buffer(f.buf, f.alloc);
     return ok;
 }
+/// ((Triforce, 11-22, the performance audit's TEX-R404, after Source A's) For each texture the eviction is about to write back:
+/// the frame of the newest drawing of another image the GPU drew over its storage (evict_reason.h). One walk of the cache,
+/// the candidates in the order of their starts; only in a pass that has write-backs
+void drawn_others(std::vector<evict_reason::Candidate>& cands) {
+    const uint64_t longest = evict_reason::by_start(cands);
+    for (auto& kv : textures) {
+        const Texture* o = kv.second.get();
+        if (!o->gpu_written || !o->guest_size) continue;
+        evict_reason::note(cands, longest, o->gpu, o->gpu + o->guest_size, o->last_written, o);
+    }
+}
 /// A batch of write-backs: one submission and one wait for all of them
 void flush_textures(std::vector<Flush>& fs) {
     bool any = false;
-    if (readback_begin()) {
+    const bool begun = readback_begin();
+    if (begun) {
         full_barrier(rb_cmd);   // (after what the submissions before wrote)
         for (Flush& f : fs) any |= flush_record(f);
     } else {
@@ -4652,15 +6816,19 @@ void flush_textures(std::vector<Flush>& fs) {
         if (logged++ < 8)
             logf("vk: a batch of %zu texture write-backs did not complete in time: not written back, its staging buffers kept "
                  "until the GPU is past them", fs.size());
-        for (Flush& f : fs)
+        for (Flush& f : fs) {
+            // ((Triforce) and the images they copy from, by the same rule: evicted now, their end waits for the copy too)
+            f.t->last_value = std::max(f.t->last_value, rec_value + 1);
             if (f.buf) {
                 Dead d{rec_value + 1, VK_NULL_HANDLE, nullptr, {}, {}};
                 d.buffer = f.buf, d.buffer_alloc = f.alloc;
                 dead.push_back(std::move(d));
                 f.buf = VK_NULL_HANDLE, f.alloc = nullptr, f.map = nullptr;
             }
+        }
     }
-    for (Flush& f : fs) f.ok = flush_finish(f, gpu_ok);
+    const bool busy = rb_pending && (!begun || (any && !gpu_ok));   // (this batch's wait timed out, or one before it is still running)
+    for (Flush& f : fs) f.ok = flush_finish(f, gpu_ok), f.busy = busy && !f.ok;
 }
 bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi) {
     std::vector<Flush> one;
@@ -4693,6 +6861,11 @@ bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     for (auto it = vw.lower_bound(lo > kFlushMax ? lo - kFlushMax : 0); it != vw.end() && it->first < hi; ++it)
         if (it->second > lo) return true;
     return false;
+}
+/// ((Triforce, THREAD-25) no lock) whether texture_gpu_written_in can be true for the range: a texture listed in vw ever had a page
+/// of it, or the range lies where the marks are not kept. False: texture_gpu_written_in is false
+bool texture_gpu_written_marked(uint64_t lo, uint64_t size) {
+    return vw_marks.any(lo, size);
 }
 
 int texture_flush_to_guest(uint64_t lo, uint64_t size) {
@@ -4750,9 +6923,18 @@ void texture_written(Texture* tex, const char* why) {
     tex->only_cleared = false;
     if (tex->sparse && !tex->gpu_written) {
         static int logged;
-        if (logged++ < 20) logf("vk: sparse texture %#llx written by the GPU (#%u)", (unsigned long long)tex->gpu, tex->id);
+        if (logged++ < 20) logf_at(log_debug, "vk: sparse texture %#llx written by the GPU (#%u)", (unsigned long long)tex->gpu, tex->id);
     }
     watch_tex(tex, "written");
+    // ((Triforce) RX_VK_GPU_WRITE_HISTORY: this draw, after which only a later buffer write replaces its texels. Once a
+    // recording's segment while nothing else wrote its storage)
+    if (gpu_write_history_on() && tex->id && tex->guest_size &&
+        !(tex->gpu_written && !tex->released && tex->gpu_draw_value == rec_value && tex->gpu_draw_segment == tl_seg &&
+          !wrote_regions::any(tex->gpu, tex->gpu + tex->guest_size))) {
+        std::lock_guard lk(gpu_wrote_mu);
+        gpu_wrote_hist.drew(tex->id, tex->gpu, tex->gpu + tex->guest_size, rec_value, tl_seg);
+        tex->gpu_draw_value = rec_value, tex->gpu_draw_segment = tl_seg;
+    }
     // (RX_VK_AUDIT_GPU_ONLY: its storage marked as the GPU's when the GPU's contents begin; not one the CPU's texels were in first)
     if (audit_on() && (tex->gpu_written ? tex->released : !tex->uploaded)) audit_mark(*tex);
     // (Triforce: a run of frames the GPU draws into it begins when it was not drawn into in the frame before: its first frame, a
@@ -4774,6 +6956,22 @@ void texture_written(Texture* tex, const char* why) {
     // gpu_written and released are set for this write)
     tex->prev_written = redrawn::prev_on_write(tex->prev_written, tex->last_written, tex->gpu_written && !tex->released, frame_no);
     tex->last_written = frame_no;
+    // ((Triforce, 11-21, the performance audit's TEX-21, after Source A's) a texture in a virtual pool that the GPU draws
+    // first has no page map (the draw marks it uploaded, and only a check records one): once finalized, its first check took
+    // the whole storage as mapped since and uploaded it over what the GPU drew. The map is recorded here, at the first write
+    // that says who wrote it: drawn_page_map.h. A check with generation 0 walks the mapping and asks what was ever written,
+    // which is not used. Under the parallel replay's lock: a segment's worker may be checking it. RX_VK_DRAWN_PAGE_MAP=0: not)
+    static const bool drawn_map = drawn_page_map::on(getenv("RX_VK_DRAWN_PAGE_MAP"));
+    if (drawn_page_map::seeds(drawn_map, why, tex->gpu, tex->guest_size, tex->page_map.size())) {
+        ParLock lk;
+        static thread_local Ranges seeded;
+        texture_dirty(*tex, WriteGen{}, seeded);
+        static std::atomic<uint64_t> n_seeded{0};
+        if (const uint64_t n = n_seeded.fetch_add(1) + 1; (n & (n - 1)) == 0)
+            logf("vk: textures in virtual pools the GPU drew first, their page map recorded at that draw: %llu so far (the last "
+                 "#%u %#llx %ux%u NVN %#x by %s; RX_VK_DRAWN_PAGE_MAP=0: at their first check, as before)", (unsigned long long)n,
+                 tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->nvn_format, why);
+    }
     tex->gpu_written = true;
     upload_same::changed(tex->same);   // ((Triforce) its image's bytes are the GPU's: no kept hash of a re-upload's is theirs)
     tex->gpu_gen = memory_generation();
@@ -4781,10 +6979,12 @@ void texture_written(Texture* tex, const char* why) {
     tex->uploaded = true;
     if (tex->owed.from) upload_owed::paid(tex->owed);   // (Triforce: the image is the content now, not what an upload still owed it)
     bake_note_written(tex);   // (Triforce: early in such a run, its texels go into its memory at this recording's end)
+    bake_list_note(tex);      // ((Triforce, 11-26, C36) and, should that not take it, the step's list has it: bakescan.h)
 }
 
 
 bool texture_touch_quick(Texture* tex, bool for_sampling) {
+    if (tex->freed_listed) reuse_drop(*tex);   // ((Triforce, 11-21, TEX-14) as texture_touch)
     tex->last_frame = frame_no;   // (the same values whichever thread stores them)
     if (const uint64_t g = tex->let_go) tex->back_gap = tex_pressure::taken_back(tex->back_gap, frame_no - g);   // (texture_touch)
     tex->let_go = 0;
@@ -4821,7 +7021,14 @@ void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
                  (unsigned long long)lo, (unsigned long long)size, (unsigned long long)wlo, (unsigned long long)whi,
                  (unsigned long long)frame_no, (unsigned long long)tl_watch_prog);
     }
+    // ((Triforce, 11-21, the performance audit's TEX-02) its regions marked before the map has it: wrote_regions.h. Whatever the
+    // switch says, so that it can be read at any time)
+    wrote_regions::mark(lo, hi);
     std::lock_guard lk(gpu_wrote_mu);
+    if (gpu_write_history_on()) {   // ((Triforce) RX_VK_GPU_WRITE_HISTORY: pending until this recording is done)
+        gpu_wrote_hist.record(lo, hi, rec_value, tl_seg);
+        return;
+    }
     auto it = gpu_wrote.find(lo);
     if (it != gpu_wrote.end() && it->second.first >= hi) {
         it->second.second = rec_value;
@@ -4834,16 +7041,36 @@ void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
 }
 /// A finished GPU write into the texture's storage it was not uploaded after (and notes it as seen)
 bool gpu_wrote_into(Texture& tex) {
-    std::lock_guard lk(gpu_wrote_mu);
-    if (gpu_wrote.empty()) return false;
     const uint64_t lo = tex.gpu, hi = tex.gpu + std::max<uint64_t>(tex.guest_size, 1);
+    // ((Triforce, 11-21, the performance audit's TEX-02) no region of its storage was ever reached by a GPU write: no, without
+    // the lock and the walk below. RX_VK_WROTE_REGIONS=0: asked of the map each time, as before; 2: both, and compared)
+    static const int regions = getenv("RX_VK_WROTE_REGIONS") ? std::clamp(atoi(getenv("RX_VK_WROTE_REGIONS")), 0, 2) : 1;
+    static std::atomic<uint64_t> st_asked{0}, st_no{0}, st_wrong{0};
+    const bool none = regions && !wrote_regions::any(lo, hi);
+    if (regions == 2 && (st_asked.fetch_add(1, std::memory_order_relaxed) + 1) % 200000 == 0)
+        logf("vk: RX_VK_WROTE_REGIONS=2: %llu asked, %llu answered no by the regions' bits, %llu of those the map said yes to (must be 0)",
+             (unsigned long long)st_asked.load(), (unsigned long long)st_no.load(), (unsigned long long)st_wrong.load());
+    if (none) {
+        st_no.fetch_add(1, std::memory_order_relaxed);
+        if (regions == 1) return false;
+    }
+    std::lock_guard lk(gpu_wrote_mu);
     uint64_t newest = 0;
-    auto it = gpu_wrote.upper_bound(lo);
-    if (it != gpu_wrote.begin()) --it;
-    for (; it != gpu_wrote.end() && it->first < hi; ++it)
-        if (it->second.first > lo && it->second.second <= completed_value && it->second.second > tex.gpu_wrote_seen)
-            newest = std::max(newest, it->second.second);
+    if (gpu_write_history_on()) {   // ((Triforce) RX_VK_GPU_WRITE_HISTORY: finished writes only; a drawn one's after its draw)
+        newest = gpu_wrote_hist.newest(lo, hi, tex.gpu_written ? tex.id : 0);
+        if (newest <= tex.gpu_wrote_seen) return false;
+    } else {
+        if (gpu_wrote.empty()) return false;
+        auto it = gpu_wrote.upper_bound(lo);
+        if (it != gpu_wrote.begin()) --it;
+        for (; it != gpu_wrote.end() && it->first < hi; ++it)
+            if (it->second.first > lo && it->second.second <= completed_value && it->second.second > tex.gpu_wrote_seen)
+                newest = std::max(newest, it->second.second);
+    }
     if (!newest) return false;
+    if (none && st_wrong.fetch_add(1, std::memory_order_relaxed) < 8)   // ((Triforce, 11-21, TEX-02) the check's: must not happen)
+        logf("vk: RX_VK_WROTE_REGIONS=2: texture %#llx (+%#llx) was written by the GPU and its regions' bits said no",
+             (unsigned long long)lo, (unsigned long long)(hi - lo));
     tex.gpu_wrote_seen = newest;
     static int logged;
     if (logged++ < 40)
@@ -4863,7 +7090,10 @@ uint64_t texture_segment() {
 void texture_segments_begin(const VkCommandBuffer* init_cmds, size_t n) {
     // (no worker records meanwhile: before the segments' workers start, and after they are all done)
     seg_inits = std::vector<SegInit>(n);
-    for (size_t i = 0; i < n; i++) seg_inits[i].cmd = init_cmds[i], seg_inits[i].open.store(true, std::memory_order_release);
+    for (size_t i = 0; i < n; i++) {
+        up_chain_drop(init_cmds[i]);   // ((Triforce) pieces of a use of it that never reached a submit: upload_piece_next)
+        seg_inits[i].cmd = init_cmds[i], seg_inits[i].open.store(true, std::memory_order_release);
+    }
 }
 void texture_segment_worker(int index) {
     tl_seg_index = index;
@@ -4882,7 +7112,9 @@ int texture_segment_end(int index) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     }
     s.open.store(false, std::memory_order_release);   // (no new image's change, and no upload, goes to it from here: it is ended)
-    if (s.used) full_barrier(s.cmd);   // (before its uploads and its commands)
+    // ((Triforce) into the piece it went on in, where an upload recorded into it was cut (upload_piece_next); the pieces are ended
+    // by the submit that takes them, texture_upload_pieces, and s.cmd, the first of them, here as before)
+    if (s.used) full_barrier(up_piece_last(s.cmd));   // (before its uploads and its commands)
     if (vkEndCommandBuffer(s.cmd) != VK_SUCCESS) return s.used ? -1 : 0;
     return s.used ? 1 : 0;
 }
@@ -4901,10 +7133,24 @@ VkDeviceSize sparse_added = 0;
 bool sparse_take(Texture* tex, VkDeviceSize n, VkDeviceMemory& mem, VkDeviceSize& off) {
     constexpr VkDeviceSize kChunk = 64ull << 20;
     n = (n + tex->sparse_align - 1) / tex->sparse_align * tex->sparse_align;
+    for (size_t i = 0; i < tex->sparse_free.size(); i++) {   // (a failed bind's memory first: a bind that keeps failing takes no more)
+        if (tex->sparse_free[i].size < n) continue;
+        mem = tex->sparse_free[i].memory, off = tex->sparse_free[i].offset;
+        tex->sparse_free.erase(tex->sparse_free.begin() + (std::ptrdiff_t)i);
+        return true;
+    }
     if (tex->sparse_chunks.empty() || tex->chunk_used + n > kChunk) {
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = std::max(kChunk, n);
         ai.memoryTypeIndex = tex->sparse_type;
+        // ((Triforce, 11-22, the performance audit's TEX-47, after Source A's) a sparse texture's chunks are not the
+        // allocator's: with the memory priorities on they name the textures' tier themselves (Source A left them at the
+        // driver's 0.5). Without the extension nothing is chained)
+        VkMemoryPriorityAllocateInfoEXT chunk_prio{VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT};
+        if (dev.memory_priority) {
+            chunk_prio.priority = memory_priority::of(memory_tiers(), memory_priority::Kind::Texture);
+            ai.pNext = &chunk_prio;
+        }
         VkDeviceMemory m = VK_NULL_HANDLE;
         if (vkAllocateMemory(dev.device, &ai, nullptr, &m) != VK_SUCCESS) {
             static int logged;
@@ -4922,6 +7168,33 @@ bool sparse_take(Texture* tex, VkDeviceSize n, VkDeviceMemory& mem, VkDeviceSize
     return true;
 }
 
+/// The queued binds that were not made: their blocks and mip tails marked unbound again, so the next write to them
+/// queues them anew rather than writing into unbacked memory (their memory goes to the texture's free list, for the retry)
+void sparse_unqueue(Texture* tex) {
+    const VkSparseImageMemoryRequirements& r = tex->sparse_req;
+    const VkExtent3D g = r.formatProperties.imageGranularity;
+    for (const VkSparseImageMemoryBind& b : sparse_binds) {
+        const uint32_t level = b.subresource.mipLevel, layer = b.subresource.arrayLayer;
+        if (level >= tex->levels || layer >= tex->layers || !g.width || !g.height) continue;
+        std::vector<uint8_t>& map = tex->tiles[(size_t)layer * tex->levels + level];
+        const uint32_t lw = std::max(1u, tex->width >> level);
+        const size_t i = (size_t)(b.offset.y / g.height) * ((lw + g.width - 1) / g.width) + b.offset.x / g.width;
+        if (i < map.size()) map[i] = 0;
+        tex->sparse_free.push_back({b.memory, b.memoryOffset, tex->sparse_align});
+    }
+    const bool single = r.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+    for (const VkSparseMemoryBind& b : sparse_opaque) {
+        const VkDeviceSize layer = single || !r.imageMipTailStride ? 0 : (b.resourceOffset - r.imageMipTailOffset) / r.imageMipTailStride;
+        if (layer < tex->tail_bound.size()) tex->tail_bound[layer] = 0;
+        const VkDeviceSize a = tex->sparse_align ? tex->sparse_align : 1;
+        tex->sparse_free.push_back({b.memory, b.memoryOffset, (b.size + a - 1) / a * a});
+    }
+    total_bytes += sparse_added;
+    sparse_added = 0;
+    sparse_binds.clear();
+    sparse_opaque.clear();
+}
+
 bool sparse_flush(Texture* tex) {
     if (sparse_binds.empty() && sparse_opaque.empty()) return true;
     VkSparseImageMemoryBindInfo ib{tex->image, (uint32_t)sparse_binds.size(), sparse_binds.data()};
@@ -4934,7 +7207,13 @@ bool sparse_flush(Texture* tex) {
     static VkFence fence = VK_NULL_HANDLE;
     if (!fence) {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        vkCreateFence(dev.device, &fi, nullptr, &fence);
+        if (vkCreateFence(dev.device, &fi, nullptr, &fence) != VK_SUCCESS) {   // (never a bind waited on through a null fence)
+            fence = VK_NULL_HANDLE;
+            static int logged;   // (retried on the next write: capped like the other sparse messages)
+            if (logged++ < 8) logf("vk: sparse texture %#llx: no fence for its binds", (unsigned long long)tex->gpu);
+            sparse_unqueue(tex);
+            return false;
+        }
     }
     VkResult res;
     {   // (bound before any work that writes the blocks is submitted: waited for here, on the recording thread. And
@@ -4954,7 +7233,10 @@ bool sparse_flush(Texture* tex) {
         vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX);
         vkResetFences(dev.device, 1, &fence);
     } else {
-        logf("vk: sparse texture %#llx: binding failed (%d)", (unsigned long long)tex->gpu, (int)res);
+        static int failed;   // (retried on the next write: capped like the other sparse messages)
+        if (failed++ < 8) logf("vk: sparse texture %#llx: binding failed (%d)", (unsigned long long)tex->gpu, (int)res);
+        sparse_unqueue(tex);
+        return false;
     }
     static int logged;
     static uint64_t next_mb = 0;
@@ -5069,33 +7351,134 @@ uint64_t texture_frame_no() {
     return frame_no;
 }
 
+namespace {
+// ((Triforce) A texel buffer view is of the imported buffer that backs its GPU address when it is made, and that import can
+// be given back and the address backed by another one later: kept by address alone, for good, a view went on being bound
+// after its buffer was destroyed. The views are kept with their buffer, and go with it, where vk_memory.cpp destroys an
+// import once the GPU is past it (destroy_import_buffer)
+using TexelViewKey = std::tuple<VkFormat, uint64_t, uint64_t>;   // (format, offset, range)
+struct TexelViews {
+    std::map<TexelViewKey, VkBufferView> views;
+    uint64_t failed_frame = UINT64_MAX;
+};
+std::mutex texel_views_mu;
+std::map<VkBuffer, TexelViews> texel_views;
+uint64_t texel_registry_failed_frame = UINT64_MAX;
+
+int texel_kind(VkFormat f) {   // 0 float, 1 unsigned integer, 2 signed integer (the numeric type a shader reads it as)
+    switch (f) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: return 1;
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_A8B8G8R8_SINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32: case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return 2;
+    default: return 0;
+    }
+}
+
+/// ((Triforce) Without robustness2's nullDescriptor a texel buffer descriptor must not be VK_NULL_HANDLE: a view of 16 zero
+/// bytes in R32_SFLOAT, R32_UINT or R32_SINT (the numeric type of the format it stands for; uniform and storage texel
+/// buffers of all three are mandatory), made once
+VkBufferView dummy_texel_view(VkFormat f) {
+    static std::mutex mu;
+    static VkBuffer buffer = VK_NULL_HANDLE;
+    static VmaAllocation alloc = nullptr;
+    static VkBufferView views[3]{};
+    static bool tried = false;
+    std::lock_guard lk(mu);
+    if (!tried) {
+        tried = true;
+        void* mapped = nullptr;
+        if (create_buffer(16, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, true, buffer,
+                          alloc, &mapped)) {
+            if (mapped) std::memset(mapped, 0, 16);
+            const VkFormat formats[3] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT};
+            for (int i = 0; i < 3; i++) {
+                VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+                ci.buffer = buffer, ci.format = formats[i], ci.offset = 0, ci.range = 16;
+                if (vkCreateBufferView(dev.device, &ci, nullptr, &views[i]) != VK_SUCCESS) views[i] = VK_NULL_HANDLE;
+            }
+        } else {
+            buffer = VK_NULL_HANDLE, alloc = nullptr;
+        }
+    }
+    return views[texel_kind(f)];
+}
+} // namespace
+
+void release_texel_buffer_views(VkBuffer buffer) {
+    // (an import never published may be dropped by the import thread too. pools_mu is never taken under this lock: the
+    // callers that give a published buffer back hold pools_mu already, and gpu_buffer takes it first and lets it go)
+    std::lock_guard lk(texel_views_mu);
+    auto it = texel_views.find(buffer);
+    if (it == texel_views.end()) return;
+    for (const auto& [key, view] : it->second.views)
+        if (view) vkDestroyBufferView(dev.device, view, nullptr);
+    texel_views.erase(it);   // (a later import may get the same handle's number)
+}
+
 VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage) {
     if (!t || !t->gpu) return VK_NULL_HANDLE;
     const int nf = view_nvn_format(t, v);
     VkFormat f = vk_format(nf).format;
     if (f == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
+    // ((Triforce) a format the device has no texel buffers of, some 3-component ones for one: no view rather than an invalid
+    // one, and a dummy view where the device has no null descriptor)
+    if (!(format_props(f).bufferFeatures & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+            logf("vk: texel buffer of format %d (%s) not supported by the device: unbound", (int)f, storage ? "storage" : "uniform");
+        return dev.null_descriptor ? VK_NULL_HANDLE : dummy_texel_view(f);
+    }
     int bw = 1, bh = 1;
     const int bpb = nvn_block_size(nf, &bw, &bh);
     if (bpb <= 0) return VK_NULL_HANDLE;
     const uint64_t size = (uint64_t)std::max(1u, t->d.width) * bpb;
     // (a formatted store into it: textures over that memory are uploaded again once the GPU is done)
     if (storage) texture_gpu_wrote(t->gpu, size);
-    static std::unordered_map<uint64_t, VkBufferView> views;
-    const uint64_t key = mix(mix(t->gpu, (uint64_t)f << 1 | storage), size);
-    auto it = views.find(key);
-    if (it != views.end()) return it->second;
+    // (asked of the pools each time, a view kept or not: the address may be backed by another import now, and the look marks
+    // the import as in use by this recording, so that it is not given back under the view)
     BufferRef b = gpu_buffer(t->gpu, size);
-    VkBufferView bv = VK_NULL_HANDLE;
-    if (b && b.offset % std::max<uint64_t>(dev.props.limits.minTexelBufferOffsetAlignment, 1) == 0) {
-        VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-        ci.buffer = b.buffer;
-        ci.format = f;
-        ci.offset = b.offset;
-        ci.range = std::min<uint64_t>(size, (uint64_t)dev.props.limits.maxTexelBufferElements * bpb);
-        vkCreateBufferView(dev.device, &ci, nullptr, &bv);
+    if (!b || b.offset % std::max<uint64_t>(dev.props.limits.minTexelBufferOffsetAlignment, 1)) return VK_NULL_HANDLE;
+    const uint64_t range = std::min<uint64_t>(size, (uint64_t)dev.props.limits.maxTexelBufferElements * bpb);
+    if (!range) return VK_NULL_HANDLE;
+    const TexelViewKey key{f, b.offset, range};
+    std::lock_guard lk(texel_views_mu);
+    auto owner = texel_views.find(b.buffer);
+    if (owner == texel_views.end()) {
+        if (texel_registry_failed_frame == frame_no) return VK_NULL_HANDLE;
+        try {
+            owner = texel_views.try_emplace(b.buffer).first;
+        } catch (const std::exception&) {
+            texel_registry_failed_frame = frame_no;
+            return VK_NULL_HANDLE;
+        }
     }
-    views[key] = bv;
-    return bv;
+    TexelViews& cache = owner->second;
+    auto it = cache.views.find(key);
+    if (it != cache.views.end()) return it->second;
+    if (cache.failed_frame == frame_no) return VK_NULL_HANDLE;   // (one failed try a buffer and present)
+    VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    ci.buffer = b.buffer;
+    ci.format = f;
+    ci.offset = b.offset;
+    ci.range = range;
+    VkBufferView view = VK_NULL_HANDLE;
+    if (vkCreateBufferView(dev.device, &ci, nullptr, &view) != VK_SUCCESS) {
+        cache.failed_frame = frame_no;   // (a refusal's handle is undefined: neither kept nor destroyed)
+        return VK_NULL_HANDLE;
+    }
+    try {
+        cache.views.emplace(key, view);
+    } catch (const std::exception&) {
+        vkDestroyBufferView(dev.device, view, nullptr);   // (the new view only: it has no entry)
+        cache.failed_frame = frame_no;
+        return VK_NULL_HANDLE;
+    }
+    return view;
 }
 
 // ---- (hookshot) VRAM compacted (on by default since the hold lets go of the dead render targets first and of long-unused
@@ -5118,6 +7501,7 @@ struct Compact {
     uint64_t runs = 0, all_moved = 0, all_freed = 0;
     // (the driver's count over 90% of what it allows, texture_frame's look every 10 presents: vram_compact.h)
     bool pressed = false;
+    uint64_t allowed = 0;   // ((Triforce, 11-22, TEX-38) and what it allows at that look, 0 before one: default_min_free)
 } compact;
 const Texture* present_source = nullptr;   // (what the present shows this frame: do_present holds its image and view)
 void compact_step(uint64_t completed) {
@@ -5144,7 +7528,11 @@ void compact_step(uint64_t completed) {
     if (!image_compact_active()) {
         if (frame_no < compact.next_check) return;
         compact.next_check = frame_no + 120;
-        static const uint64_t min_free = (uint64_t)(getenv("RX_VK_COMPACT_MB") ? std::max(1, atoi(getenv("RX_VK_COMPACT_MB"))) : 512) << 20;
+        // ((Triforce, 11-22, the performance audit's TEX-38, after Source A's) with no switch, a sixteenth of the allowance of the
+        // last look, 64 to 512 MB (vram_compact.h default_min_free): 512 on a card that allows 8 GB or more, as it was.
+        // RX_VK_COMPACT_MB=<MB>: that size, whatever the card)
+        static const uint64_t asked = (uint64_t)(getenv("RX_VK_COMPACT_MB") ? std::max(1, atoi(getenv("RX_VK_COMPACT_MB"))) : 0) << 20;
+        const uint64_t min_free = asked ? asked : vram_compact::default_min_free(compact.allowed);
         uint64_t block_bytes = 0, free_bytes = 0;
         if (!textures_pool_usage(&block_bytes, &free_bytes) ||
             free_bytes < vram_compact::run_from(min_free, compact.pressed))
@@ -5283,11 +7671,34 @@ struct BakeBatch {
 std::deque<BakeBatch> bake_batches;
 uint64_t st_bake_wb, st_bake_wb_bytes, st_bake_wb_lost, st_bake_wb_logged;
 uint64_t st_bake_gpu, st_bake_gpu_bytes, swizzle_map_bytes, swizzle_map_n;   // (texture_end_recording's, below)
+// ((Triforce, 11-26, C36) the step's scan: steps by the list and by the whole cache, the listed textures looked at and
+// the cache's that the walk would have looked at, and RX_VK_BAKE_SCAN=check's armed textures the list did not have)
+std::atomic<uint64_t> st_scan_list{0}, st_scan_all{0}, st_scan_looked{0}, st_scan_cache{0}, st_scan_missed{0};
 struct BakeKind { uint32_t w, h, levels; int format; uint64_t n, bytes; };
 std::unordered_map<uint64_t, BakeKind> bake_kinds;   // (what it wrote back, by size and format: the log's largest)
 bool bake_writeback_on() {
     static const bool on = !getenv("RX_VK_BAKE_WRITEBACK") || atoi(getenv("RX_VK_BAKE_WRITEBACK")) != 0;
     return on;
+}
+// ((Triforce, 11-26, C36) RX_VK_BAKE_SCAN, read once, and logged when not the default and the write-back is on: bakescan.h)
+bakescan::Mode bake_scan_mode() {
+    static const bakescan::Mode scan = [] {
+        const bakescan::Mode m = bakescan::mode_of(getenv("RX_VK_BAKE_SCAN"));
+        if (m != bakescan::kList && bake_writeback_on())
+            logf("vk: RX_VK_BAKE_SCAN=%s: the bake write-back's scan walks the whole texture cache every fourth present, as "
+                 "before%s", getenv("RX_VK_BAKE_SCAN"),
+                 m == bakescan::kCheck ? ", and counts the armed textures its list does not hold (must be 0)"
+                                       : ", and keeps no list");
+        return m;
+    }();
+    return scan;
+}
+// ((Triforce, 11-26, C36) whether bake_list is kept: not where nothing reads it (RX_VK_BAKE_WRITEBACK=0: no step at all;
+// RX_VK_BAKE_SCAN=all: the walk of the whole cache, as before). =check, which asks it, and the lab knob nobakescan keep it:
+// bakescan::kept)
+bool bake_list_kept() {
+    static const bool kept = bakescan::kept(bake_writeback_on(), bake_scan_mode());
+    return kept;
 }
 void bake_writeback_step(uint64_t completed) {
     if (!bake_writeback_on()) return;
@@ -5304,10 +7715,16 @@ void bake_writeback_step(uint64_t completed) {
                     watch_tex(t, "baked: its texels written into its memory");
                 } else {
                     t->wb_written = 0, st_bake_wb_lost++;
+                    bake_list_note(t);   // ((C36) listed again: bakescan.h)
                 }
-            } else {   // (gone, finalized or drawn again since: its memory is left as it is; drawn again, it is listed again)
+            } else {   // (gone, finalized or drawn again since: its memory is left as it is)
                 if (it.f.buf) destroy_buffer(it.f.buf, it.f.alloc);
-                if (t && t->wb_written == it.written) t->wb_written = 0;
+                // ((C36) and the list told: a finalized one is listed again, never ripe while released; one drawn anew
+                // was listed by texture_written)
+                if (t && t->wb_written == it.written) {
+                    t->wb_written = 0;
+                    bake_list_note(t);
+                }
                 st_bake_wb_lost++;
             }
         }
@@ -5334,28 +7751,80 @@ void bake_writeback_step(uint64_t completed) {
     // (drawn in one frame, four presents or more ago; still the game's, and sampled in the last four presents: the game's own
     // draws say its storage is still this texture's. The small ones the eviction calls baked; the guest window's, which the
     // game's code can read)
+    // ((Triforce, 11-26, the GPU audit's C36) Not by a walk of the whole cache (1.1% of the Presentation Thread at Lake
+    // Hylia, for nothing where the recordings write them back): bake_list holds every texture that passes the tests time
+    // does not change (bakescan::armed: told wherever a texture can become armed), and the rest (bakescan::ripe, the image,
+    // its format) is asked of the listed ones here, as it was of all. The caps as before (bakescan::room); the oldest listed
+    // go first, and one no step can take does not stop the newer ones. RX_VK_BAKE_SCAN=all: the whole cache and no list, as
+    // before; =check: the whole cache, and what the list would have missed counted, each once (armed and not listed: must
+    // be 0). The lab knob nobakescan: the whole cache in its phases)
+    const bakescan::Mode scan = bake_scan_mode();
+    const bool whole = scan != bakescan::kList || lab_ab::on("nobakescan");
+    static std::vector<Texture*> listed;
+    bake_list.settle(listed);   // (in every mode: those armed no more leave it; with RX_VK_BAKE_SCAN=all it is empty)
+    if (scan == bakescan::kCheck)
+        for (auto& kv : textures) {
+            Texture* t = kv.second.get();
+            if (!bakescan::armed(t->gpu_written, t->first_written, t->last_written, t->wb_written) || t->wb_listed) continue;
+            if (const uint64_t n = st_scan_missed.fetch_add(1, std::memory_order_relaxed); n < 20)
+                logf_at(log_warn, "vk: RX_VK_BAKE_SCAN=check: #%u %#llx %ux%u NVN %#x is armed for the bake write-back and not "
+                        "listed (drawn at frame %llu, written back for %llu, now %llu): the list would have missed it",
+                        t->id, (unsigned long long)t->gpu, t->width, t->height, t->nvn_format, (unsigned long long)t->last_written,
+                        (unsigned long long)t->wb_written, (unsigned long long)frame_no);
+            bake_list_note(t);   // (listed now: counted once, not again at each step)
+        }
     BakeBatch nb;
     uint64_t bytes = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    for (auto& kv : textures) {
-        Texture* t = kv.second.get();
-        if (!t->gpu_written || t->released || t->only_cleared || !t->first_written || t->first_written != t->last_written ||
-            t->wb_written == t->last_written || frame_no < t->last_written + 4 || frame_no - t->last_frame > 4 ||
-            t->bytes > (4ull << 20) || t->gpu >= (1ull << 39) || !t->image || !flushable(*t))
-            continue;
-        if (nb.items.size() >= 24 || bytes + t->guest_size > (8ull << 20)) break;   // (the rest four presents on)
+    const auto take = [&](Texture* t) {   // (false: the step is full)
+        if (!bakescan::armed(t->gpu_written, t->first_written, t->last_written, t->wb_written) ||
+            !bakescan::ripe(t->released, t->only_cleared, t->last_written, t->last_frame, t->bytes, t->gpu, frame_no) ||
+            !t->image || !flushable(*t))
+            return true;
+        // ((C36) one no step can take (more than a step's 8 MB of storage) does not stop the newer ones in the list; the walk
+        // of the whole cache stops at it, as before)
+        if (!whole && !bakescan::room(0, 0, t->guest_size)) return true;
+        if (!bakescan::room(nb.items.size(), bytes, t->guest_size)) return false;   // (the rest four presents on)
         if (!cmd) {
             cmd = upload_cmd();
             full_barrier(cmd, "bake write-back: before the copies");
         }
         BakeItem it{Flush{t, t->gpu, t->gpu + t->guest_size}, t->id, t->gpu, t->last_written};
         it.f.ignore_cpu = audit_on();
-        if (!flush_record(it.f, cmd)) continue;   // (no staging buffer: tried again four presents on)
+        if (!flush_record(it.f, cmd)) return true;   // (no staging buffer: tried again four presents on)
         t->wb_written = t->last_written, t->wb_done_frame = 0;
         t->last_value = std::max(t->last_value, rec_value);   // (its end, if it goes now, waits for the copy)
         bytes += t->guest_size;
         nb.items.push_back(std::move(it));
+        return true;
+    };
+    if (whole) {
+        st_scan_all.fetch_add(1, std::memory_order_relaxed);
+        for (auto& kv : textures)
+            if (!take(kv.second.get())) break;
+    } else {
+        st_scan_list.fetch_add(1, std::memory_order_relaxed);
+        st_scan_cache.fetch_add(textures.size(), std::memory_order_relaxed);
+        size_t looked = 0;   // (up to where the caps stopped it)
+        for (Texture* t : listed) {
+            looked++;
+            if (!take(t)) break;
+        }
+        st_scan_looked.fetch_add(looked, std::memory_order_relaxed);
     }
+    // ((Triforce, 11-26, C36) bakescan.h: a line of its own every 600 presents (a multiple of 4: after this step's settle),
+    // so that a run with nothing written back, and both arms of the knob's A/B, say it. Listed at this step: what that
+    // settle kept (listed, the step's copy), all of it armed then, those the step took included)
+    if (frame_no % 600 == 0)
+        logf("vk: the bake write-back's scan: by the list at %llu steps (%llu listed textures looked at; the cache held %llu at "
+             "those steps), by the whole cache at %llu steps; %zu listed at this step, %llu listed in all; armed and not "
+             "listed (counted with RX_VK_BAKE_SCAN=check, each once, must be 0): %llu (RX_VK_BAKE_SCAN=all: the whole cache "
+             "and no list, as before)", (unsigned long long)st_scan_list.load(std::memory_order_relaxed),
+             (unsigned long long)st_scan_looked.load(std::memory_order_relaxed),
+             (unsigned long long)st_scan_cache.load(std::memory_order_relaxed),
+             (unsigned long long)st_scan_all.load(std::memory_order_relaxed), listed.size(),
+             (unsigned long long)bake_list.added.load(std::memory_order_relaxed),
+             (unsigned long long)st_scan_missed.load(std::memory_order_relaxed));
     if (nb.items.empty()) return;
     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};   // (the copies' writes, for the host)
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -5422,7 +7891,7 @@ bool swizzle_back_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = swz_layout;
-    const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &swz_pipe);
+    const VkResult r = texture_compute_pipeline(ci, &swz_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
     state = 1;
@@ -5654,6 +8123,55 @@ struct Press {
     size_t step = 0;     // (live textures a pass over the budget lets go of at most; 0: no step)
     uint64_t next = 0;   // (the present of the next look while a pass stopped at its step; 0: the next tenth)
 } press;
+// ((Triforce, 11-22, the performance audit's OS-05, after Source A's: commit_room.h) the switches, read once.
+// RX_VK_TEX_COMMIT_RESERVE_MB=<MB>: the textures give back the shortfall of free commit under it (off unless set);
+// RX_VK_TEX_COMMIT_GROWTH: the page files' room to grow counted as free (0 never, 1 always, unset with a reserve)
+uint64_t commit_reserve() {
+    static const uint64_t v = commit_room::reserve_of(getenv("RX_VK_TEX_COMMIT_RESERVE_MB"));
+    return v;
+}
+bool commit_growth_on() {
+    static const bool v = commit_room::growth_on(getenv("RX_VK_TEX_COMMIT_GROWTH"), commit_reserve());
+    return v;
+}
+int64_t commit_free_mb() {   // (RX_VK_TEX_COMMIT_FREE_MB, tex_pressure::commit_low's: -1 for its default)
+    static const int64_t v = getenv("RX_VK_TEX_COMMIT_FREE_MB") ? atoll(getenv("RX_VK_TEX_COMMIT_FREE_MB")) : -1;
+    return v;
+}
+/// ((Triforce, 11-22, OS-05) The page files' room to grow, capped by their drives' free space (commit_room::growth over the
+/// records Windows gives), asked at most once a second: the last answer meanwhile. 0 on any failure, and elsewhere than Windows
+uint64_t page_file_growth() {
+#ifdef _WIN32
+    static uint64_t last = 0;
+    static std::chrono::steady_clock::time_point asked_at{};
+    static bool asked = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (asked && now - asked_at < std::chrono::seconds(1)) return last;
+    asked = true, asked_at = now, last = 0;
+    using Query = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static const Query query = (Query)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!query) return 0;
+    std::vector<uint64_t> buf(512);   // (4 KB, 8-byte aligned, as the records' names are pointers)
+    ULONG got = 0;
+    LONG status;
+    while ((status = query(commit_room::kPageFileClass, buf.data(), (ULONG)(buf.size() * 8), &got)) == (LONG)0xC0000004L &&
+           buf.size() < 8192)   // (STATUS_INFO_LENGTH_MISMATCH: room for more records, to 64 KB)
+        buf.resize(buf.size() * 2);
+    if (status < 0) return 0;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    last = commit_room::growth((const uint8_t*)buf.data(), std::min<size_t>(got, buf.size() * 8), si.dwPageSize ? si.dwPageSize : 4096,
+                               [](char drive) -> uint64_t {
+                                   const wchar_t root[] = {(wchar_t)drive, L':', L'\\', 0};
+                                   ULARGE_INTEGER free_bytes{};
+                                   return GetDiskFreeSpaceExW(root, &free_bytes, nullptr, nullptr) ? free_bytes.QuadPart : 0;
+                               });
+    return last;
+#else
+    return 0;
+#endif
+}
+uint64_t commit_grown = 0;   // ((Triforce, OS-05) the growth the last commit_now counted in, for the log)
 /// (Triforce) What the system may still commit and its limit: Windows charges a discrete card's memory to the commit too
 /// (tex_pressure.h commit_low). False where it is not known (elsewhere device memory is not charged so)
 bool commit_now(uint64_t* avail, uint64_t* limit) {
@@ -5662,6 +8180,14 @@ bool commit_now(uint64_t* avail, uint64_t* limit) {
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return false;
     *avail = ms.ullAvailPageFile, *limit = ms.ullTotalPageFile;
+    // ((Triforce, 11-22, OS-05) and, where it is counted and less is free than the reserve or commit_low's line, what the page
+    // files may still grow by: free commit to come, which commit_low and the reserve's cut see alike. Not counted unless one of
+    // RX_VK_TEX_COMMIT_RESERVE_MB and RX_VK_TEX_COMMIT_GROWTH is set: then nothing changes here)
+    commit_grown = 0;
+    if (commit_room::read_growth(commit_growth_on(), *avail, commit_reserve(), commit_room::low_line(*limit, commit_free_mb()))) {
+        commit_grown = page_file_growth();
+        *avail += commit_grown, *limit += commit_grown;
+    }
     return true;
 #else
     (void)avail, (void)limit;
@@ -5670,7 +8196,15 @@ bool commit_now(uint64_t* avail, uint64_t* limit) {
 }
 void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evict_to, bool known, uint64_t used, uint64_t allowed,
                    bool dead_only, uint64_t hold_to, uint64_t rule_to);
+/// ((Triforce) RX_VK_GPU_WRITE_HISTORY) the GPU's buffer writes of the recordings done by `completed` published (each present, and
+/// every 32 recordings: a load submits for seconds between presents)
+void texture_complete_writes(uint64_t completed) {
+    if (!gpu_write_history_on()) return;
+    std::lock_guard lk(gpu_wrote_mu);
+    gpu_wrote_hist.complete(completed);
+}
 void texture_frame(uint64_t completed) {
+    texpack_tick();   // ((Triforce, 11-24) Evil HD's texture pack)
     upload_frame_report();
     upload_earliest_report();   // ((Triforce, 11-17) its line every 600 frames)
     frame_upload_ns.store(0, std::memory_order_relaxed);
@@ -5719,6 +8253,7 @@ void texture_frame(uint64_t completed) {
                  (long long)st_deferred.load(std::memory_order_relaxed));
     }
     completed_value = completed;
+    texture_complete_writes(completed);
     frame_no++;
     {   // (Triforce) The presents a second, for texture_sweep's waits (present_rate.h): they count presents, set at 60 a second,
         // and below 60 an age counts for what it is at 60, so that a card short of memory, the one that runs slow, does not
@@ -5761,14 +8296,34 @@ void texture_frame(uint64_t completed) {
             uint64_t used = 0, allowed = 0;
             return (vram_usage(&used, &allowed) && allowed <= (6ull << 30) + (512ull << 20) ? 64ull : 256ull) << 20;
         }();
+        // ((Triforce, 11-22, the performance audit's TEX-28, after Source A's) An arena is taken again once the GPU is done
+        // with the submission that read it, known a present later, so frames that stage in a row use two in turn; where 64 MB
+        // are kept the one that had its turn was freed at every second present of a load and made again the present after
+        // (9 to 41 ms each on a handheld). An idle arena staged into in the last RX_VK_STAGING_BURST_S seconds (2) may stay
+        // while the arenas add up to 256 MB, unless VRAM is over 90% of the allowance (pool_pressed, the last look's):
+        // staging_keep.h. Where 256 MB are kept anyway nothing changes. =0: as before)
+        static const int64_t burst_s = staging_keep::burst_s(getenv("RX_VK_STAGING_BURST_S"));
         uint64_t kept = 0;
+        // ((Triforce, 11-22, the performance audit's MEM-141, after Source A's) while the swap hold is on (linux_pressure.h;
+        // never on Windows): the arenas the GPU is done with go as the hold begins, and after 5 s unused from then on
+        const bool swap_hold_on = memory_swap_hold();
+        static bool swap_hold_was = false;
+        const bool swap_hold_began = swap_hold_on && !swap_hold_was;
+        swap_hold_was = swap_hold_on;
         for (auto it = arenas.begin(); it != arenas.end();) {
             const bool idle = it->value <= completed && it->value != rec_value;
             // (and one nothing has staged into for 30 s: Kokiri Forest's gameplay stages next to nothing, and the 64 MB it kept are VRAM
             // behind the BAR. A load makes one again. RX_VK_STAGING_IDLE_S=<n>: that long, 0: kept)
             static const int64_t idle_s = getenv("RX_VK_STAGING_IDLE_S") ? atoll(getenv("RX_VK_STAGING_IDLE_S")) : 30;
-            const bool stale = idle_s && std::chrono::steady_clock::now() - it->used_at > std::chrono::seconds(idle_s);
-            if (idle && (it->size > kArena || kept + it->size > keep || stale)) {
+            const int64_t idle_now = linux_pressure::arena_idle_s(swap_hold_on, idle_s);   // ((Triforce, 11-22, MEM-141))
+            const bool stale = idle_now && (swap_hold_began || std::chrono::steady_clock::now() - it->used_at > std::chrono::seconds(idle_now));
+            const int64_t since_used_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - it->used_at).count();
+            // ((Triforce, 11-22) TEX-28's room through a load's burst, but not while MEM-141's swap hold is on)
+            const uint64_t allowance =
+                swap_hold_on ? keep : staging_keep::allowance(keep, staging_keep::recent(burst_s, pool_pressed, since_used_ms));
+            if (idle && (it->size > kArena || kept + it->size > allowance || stale)) {
+                if (swap_hold_on) memory_swap_valve(1, it->size);
                 destroy_buffer(it->buffer, it->allocation);
                 it = arenas.erase(it);
                 continue;
@@ -5780,19 +8335,24 @@ void texture_frame(uint64_t completed) {
             PROCESS_MEMORY_COUNTERS_EX pm{};
             pm.cb = sizeof pm;
             if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm))
-                logf("vk: memory: working set %llu MB (peak %llu), private %llu MB, staging %llu MB in %zu arenas",
+                logf("vk: memory: working set %llu MB (peak %llu), private %llu MB, staging %llu MB in %zu arenas, %lld made so "
+                     "far (%.0f ms)",
                      (unsigned long long)(pm.WorkingSetSize >> 20), (unsigned long long)(pm.PeakWorkingSetSize >> 20),
-                     (unsigned long long)(pm.PrivateUsage >> 20), (unsigned long long)(kept >> 20), arenas.size());
+                     (unsigned long long)(pm.PrivateUsage >> 20), (unsigned long long)(kept >> 20), arenas.size(),
+                     (long long)st_arena_makes.load(std::memory_order_relaxed),
+                     (double)st_arena_make_ns.load(std::memory_order_relaxed) / 1e6);
 #if defined(__linux__) && defined(__GLIBC__)
             // (glibc's heap: what its arenas hold free. The shader translation and the loads' decoding leave their garbage spread through
             // the threads' arenas (26 of them, 1.2 GB resident in Kokiri Forest, the heap's growth in a scene change never going back),
             // and a free chunk's pages are the process's till malloc_trim gives them to the system. Asked on a worker, when 192 MB or
             // more are free: RX_VK_MALLOC_TRIM_MB=<n>: that many, 0: never; the "vk: malloc:" line says what the arenas hold)
             // (every 1800 presents: mallinfo2 walks every free chunk of every arena with its lock held)
+            // ((Triforce, 11-22, the performance audit's MEM-141) while the swap hold is on: every 600 presents, from 64 MB free
             static std::atomic<bool> busy{false};
-            if (frame_no % 1800 == 0 && !busy.exchange(true))
-                jobs_push([] {
-                    static const uint64_t trim_mb = getenv("RX_VK_MALLOC_TRIM_MB") ? (uint64_t)atoll(getenv("RX_VK_MALLOC_TRIM_MB")) : 192;
+            if (frame_no % linux_pressure::trim_every(swap_hold_on, 1800) == 0 && !busy.exchange(true))
+                jobs_push([swap_hold_on] {
+                    static const uint64_t trim_set = getenv("RX_VK_MALLOC_TRIM_MB") ? (uint64_t)atoll(getenv("RX_VK_MALLOC_TRIM_MB")) : 192;
+                    const uint64_t trim_mb = linux_pressure::trim_mb(swap_hold_on, trim_set);
                     const struct mallinfo2 a = mallinfo2();
                     PROCESS_MEMORY_COUNTERS_EX pm0{};
                     pm0.cb = sizeof pm0;
@@ -5820,6 +8380,12 @@ void texture_frame(uint64_t completed) {
     bake_writeback_step(completed);   // (Triforce: what the GPU baked, into the game's memory too)
     bake_reupload_step(completed);    // (lab: RX_VK_BAKE_REUPLOAD)
     compact_step(completed);   // (hookshot, RX_VK_COMPACT: while its pass is open nothing of the textures' pool is freed)
+    // ((Triforce, 11-21, the performance audit's THREAD-21, its first step) what this loop costs a present is counted, and
+    // nothing else changes: dead_count.h. The port's bounded step is built only if a present spends 3 ms here)
+    if (frame_no % 600 == 0) reuse_report();   // ((Triforce, 11-21, TEX-14) decoded ASTC used again: what it cost and found)
+    static dead_count::Counts dead_ct;
+    uint64_t dead_destroyed = 0, dead_pooled = 0;
+    const auto dead_t0 = std::chrono::steady_clock::now();
     for (auto it = dead.begin(); it != dead.end();) {
         if (compact.in_pass) break;   // (hookshot, RX_VK_COMPACT: nothing is freed while a pass is open; a frame or two)
         if (it->value > completed) {
@@ -5829,6 +8395,7 @@ void texture_frame(uint64_t completed) {
         if (it->pool_key) {   // (a render target's image: kept for the next of its shape, above)
             pool_put(*it);
             it = dead.erase(it);
+            dead_pooled++;
             continue;
         }
         for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
@@ -5836,6 +8403,23 @@ void texture_frame(uint64_t completed) {
         if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
         for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);
         it = dead.erase(it);
+        dead_destroyed++;
+    }
+    {
+        const double dead_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dead_t0).count();
+        if (dead_ct.note(dead_destroyed, dead_pooled, dead_ms, dead.size()) && dead_ct.over_say <= 64)
+            logf("vk: dead images: %llu destroyed and %llu pooled in %.1f ms in one present, %zu left waiting for the GPU",
+                 (unsigned long long)dead_destroyed, (unsigned long long)dead_pooled, dead_ms, dead.size());
+        if (dead_ct.due(frame_no)) {
+            if (dead_ct.destroyed || dead_ct.pooled)
+                logf("vk: dead images (%llu presents): %llu destroyed and %llu pooled in %.1f ms in all; the worst present %.2f ms "
+                     "(%llu destroyed, %llu left); %llu presents of %.0f ms or more, %llu of %.0f ms or more",
+                     (unsigned long long)dead_ct.presents, (unsigned long long)dead_ct.destroyed, (unsigned long long)dead_ct.pooled,
+                     dead_ct.ms, dead_ct.worst_ms, (unsigned long long)dead_ct.worst_destroyed, (unsigned long long)dead_ct.worst_left,
+                     (unsigned long long)dead_ct.over_say, dead_count::kSayMs, (unsigned long long)dead_ct.over_worth,
+                     dead_count::kWorthMs);
+            dead_ct.reset();
+        }
     }
     pool_trim();
     // A budget: RX_VK_VRAM_MB of textures (default 4096), and less when the driver says the process is near what it
@@ -5890,6 +8474,11 @@ void texture_frame(uint64_t completed) {
     const bool preset_budget = opts.vram_mb > 0 && !vram_env && preset_caps_memory();
     uint64_t budget = preset_texture_budget((uint64_t)std::max(opts.vram_mb, 0), preset_budget, vram_env,
                                             dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, own);
+    // ((Triforce, 11-22, the performance audit's MEM-141, after Source A's) an integrated GPU's textures are the PC's RAM:
+    // while the swap hold says the PC is short the budget is less by that much, never under 512 MB, and comes back 256 MB a
+    // sample (linux_pressure.h; RX_VK_VRAM_MB decides outright; 0 on Windows and without RX_VK_SWAP_RESERVE_MB)
+    if (const uint64_t cut = memory_swap_cut(); cut && !vram_env && dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        budget = linux_pressure::cut_budget(budget, cut);
     if (preset_budget && known) {
         // Safety clamp: do not exceed 75% of driver-allowed memory on constrained VRAM (prevents VK_ERROR_DEVICE_LOST)
         budget = std::min(budget, (allowed / 4) * 3);
@@ -5925,7 +8514,7 @@ void texture_frame(uint64_t completed) {
     // ends the game. RX_VK_TEX_COMMIT_FREE_MB=<MB>: low under that much free, 0: never; NX2navi's default: 4 GB or a tenth)
     bool commit_low = false;
     if (press.live) {
-        static const int64_t want_mb = getenv("RX_VK_TEX_COMMIT_FREE_MB") ? atoll(getenv("RX_VK_TEX_COMMIT_FREE_MB")) : -1;
+        static const int64_t want_mb = commit_free_mb();
         uint64_t avail = 0, limit = 0;
         commit_low = want_mb && commit_now(&avail, &limit) && tex_pressure::commit_low(avail, limit, want_mb);
         static bool was_low;
@@ -5971,13 +8560,19 @@ void texture_frame(uint64_t completed) {
         if (textures_pool_usage(&pool_blocks, &pool_free)) reclaim = vram_compact::reclaimable(block_free, pool_free);
     }
     const uint64_t pressure = by_blocks ? used : used - std::min(used, reclaim);
+    texpack_pressure(known, pressure, allowed, press.live ? press_pct : 0);   // ((Triforce, 11-27/28) Evil HD's pack: texpack_pressure)
     pool_pressed = known && pressure > allowed / 10 * 9;   // (the target pool given back meanwhile)
+    pool_tier = target_pool::tier(known, pressure, allowed);   // ((Triforce, 11-21, TEX-29) halved above 90%, none above 97%)
     compact.pressed = known && vram_compact::pressed(used, allowed);   // (hookshot, RX_VK_COMPACT: by the driver's own count)
+    compact.allowed = known ? allowed : 0;   // ((Triforce, 11-22, TEX-38) the free space a run starts from, by the card)
     // ((Triforce) the live line in the size's place (above, tex_pressure.h): none while under it, and once past it the textures
     // less the excess over 2% under it, at each look until the use is there; the fixed size while the commit is low. Before the
     // 90% rule, which then asks for less)
     press.acting = press.live && !press.held && tex_pressure::acts(pressure, allowed, press_pct, press.acting);
     if (press.live) budget = tex_pressure::budget(own, total_bytes, pressure, allowed, press_pct, commit_low, press.acting);
+    // ((Triforce) the budget as a size (the fixed one, or the live line's), before the 90% and 97% rules take their excess off
+    // it: rule_to below)
+    const uint64_t size_budget = budget;
     if (known && pressure > allowed / 10 * 9) {
         const uint64_t over = pressure - allowed / 10 * 9;
         budget = std::min(budget, total_bytes > over ? total_bytes - over : 0);
@@ -6009,15 +8604,45 @@ void texture_frame(uint64_t completed) {
     // not grow, and what this evicts frees space inside the blocks that the count keeps. Ten frames later it squeezed again: a
     // ratchet. On a 4 GB RX 5500M (3337 MB used of 3337, 1224 MB free in the blocks) a paused game, whose scene draws nothing,
     // lost 1700 MB of textures in seconds, made again on unpausing (the long wait), and the HUD's drawn textures went with them.
-    // RX_VK_SQUEEZE_ALWAYS=1: as before
+    // ((Triforce) But only while the count is within the allowance: past it the driver pages VRAM out to system memory, whatever
+    // room the blocks hold (an RTX 5050 8 GB at 7602 MB used of 6982 allowed, 1649 MB free in the blocks, paged 4.5 GB and
+    // ran at 14-25 fps).) RX_VK_SQUEEZE_ALWAYS=1: as before
     static const bool squeeze_always = getenv("RX_VK_SQUEEZE_ALWAYS") != nullptr;
-    const bool room_in_blocks = !squeeze_always && block_free >= allowed / 8;
+    const bool room_in_blocks = !squeeze_always && used <= allowed && block_free >= allowed / 8;
     if (known && !by_blocks && used > allowed / 100 * 97 && !room_in_blocks) {
         const uint64_t over = used - allowed / 100 * 97;
         budget = std::min(budget, total_bytes > over ? total_bytes - over : 0);
         rule_budget = std::min(rule_budget, total_bytes > over ? total_bytes - over : 0);
     }
-    const uint64_t rule_to = vram_compact::rule_target(total_bytes, rule_budget);
+    // ((Triforce, 11-22, the performance audit's OS-05, after Source A's: commit_room.h) Near Windows' commit limit, on any card:
+    // while less commit is free than RX_VK_TEX_COMMIT_RESERVE_MB (the page files' room to grow counted in), the textures at most
+    // what they hold less that shortfall, never under 1 GB, as the 97% rule takes its excess. Off unless the reserve is set;
+    // not on Linux, where commit_now knows nothing
+    if (const uint64_t reserve = commit_reserve()) {
+        uint64_t avail = 0, limit = 0;
+        const uint64_t cap = commit_now(&avail, &limit) ? commit_room::cap(total_bytes, avail, reserve) : UINT64_MAX;
+        budget = std::min(budget, cap);
+        rule_budget = std::min(rule_budget, cap);
+        static bool was_near;
+        static int told;
+        const bool near_now = cap != UINT64_MAX;
+        if ((near_now != was_near && told++ < 16) || (near_now && frame_no % 600 == 0))
+            logf("vk: commit limit %s: %llu MB of %llu free (%llu MB of it the page files' room to grow), the reserve %llu MB: textures "
+                 "%llu MB, %s (RX_VK_TEX_COMMIT_RESERVE_MB=0: no cut)", near_now ? "near" : "no longer near",
+                 (unsigned long long)(avail >> 20), (unsigned long long)(limit >> 20), (unsigned long long)(commit_grown >> 20),
+                 (unsigned long long)(reserve >> 20), (unsigned long long)(total_bytes >> 20),
+                 near_now ? "held to what they hold less the shortfall, 1 GB at least" : "as before");
+        was_near = near_now;
+    }
+    // ((Triforce) RX_VK_EVICT_EXCESS, on by default; =0 or the lab's knob noexcess: 7/8 of the rules' budget, as before) the 90%
+    // and 97% rules' part of the pass goes down to their budget less 64 MB, the size's to 7/8 of it: vram_compact.h
+    static const bool excess_env = [] {
+        const char* e = getenv("RX_VK_EVICT_EXCESS");
+        return !e || atoi(e) != 0;
+    }();
+    const uint64_t rule_to = excess_env && !lab_ab::on("noexcess")
+        ? vram_compact::rule_target(total_bytes, size_budget, rule_budget)
+        : vram_compact::rule_target(total_bytes, rule_budget);
     // (hookshot, RX_VK_COMPACT: the driver's limit asks for more than the reserve does: a pass over the budget, to 7/8 of it, as
     // before. Rare once the reserve is set: its line is 17 points under the limit's and counts the textures' free space out, so
     // this takes more than that share of the allowance free in their pool. Otherwise the pass is the hold's, and what the
@@ -6030,9 +8655,22 @@ void texture_frame(uint64_t completed) {
         {
             std::lock_guard lk(pool_mu);
             logf("vk: render target images: %llu reused from the pool, %llu made new, %llu destroyed from it; it holds %llu "
-                 "(%llu MB)%s", (unsigned long long)st_pool_reused, (unsigned long long)st_pool_made,
+                 "(%llu MB of %llu, tier %d)%s", (unsigned long long)st_pool_reused, (unsigned long long)st_pool_made,
                  (unsigned long long)st_pool_destroyed, (unsigned long long)pool_n, (unsigned long long)(pool_bytes >> 20),
+                 (unsigned long long)(pool_cap() >> 20), pool_tier,
                  pool_cap() ? (pool_pressed ? ", VRAM short: given back" : "") : " (RX_VK_TARGET_POOL_MB=0)");
+            if (reuse_memory_level() >= 1) {   // ((Triforce, RX_VK_TARGET_REUSE_MEMORY) the take by size, and why it missed)
+                using target_pool::Miss;
+                const auto m = [](Miss w) { return (unsigned long long)st_pool_miss[(int)w]; };
+                logf("vk: render targets by size (RX_VK_TARGET_REUSE_MEMORY=%d): %llu took a pooled image's memory, %llu missed "
+                     "after their image was taken by size; not taken: %llu with the pool empty, %llu with none in it a present yet, "
+                     "%llu with none of a kind they can use, %llu with all smaller (the largest %llu%% short on average), %llu with "
+                     "all over 1.5 times, %llu with some of each, %llu over a block, %llu not told by the driver, %llu not bound",
+                     reuse_memory_level(), (unsigned long long)st_pool_resized, (unsigned long long)st_pool_stolen, m(Miss::empty),
+                     m(Miss::too_new), m(Miss::unusable), m(Miss::too_small),
+                     m(Miss::too_small) ? (unsigned long long)(st_pool_small_gap_pct / st_pool_miss[(int)Miss::too_small]) : 0ull,
+                     m(Miss::too_big), m(Miss::between), m(Miss::over_block), m(Miss::requirements), m(Miss::not_bound));
+            }
         }
         // ((Triforce) by live use: the budget the line sets, or while it sets none what the textures may hold before they reach
         // it (tex_pressure::shown), and the line; the lab's scenario_report reads the line up to the textures' count)
@@ -6049,6 +8687,17 @@ void texture_frame(uint64_t completed) {
              textures.size(), live_note,
              known && used > allowed / 100 * 97 && room_in_blocks ? " (at the driver's limit, room in the blocks: not squeezed)" : "");
         // (what takes it: decoded ASTC, the GPU's images, the rest; the largest)
+        // ((Triforce, 11-22, the performance audit's DESC-30, after Source B's) RX_VK_LOG_BAKED read once, its list filled
+        // only for it, and the largest few of each list found by a partial sort: every 600 presents this filled a list only
+        // that switch reads and sorted every texture to print eight. The lines' text is as it was (which of several
+        // textures of one size is listed was never fixed). The lab's "diagold" phases: both lists and the whole sorts
+        static const bool log_baked = getenv("RX_VK_LOG_BAKED") != nullptr;
+        const bool diag_old = lab_ab::on("diagold");
+        const auto larger = [](const Texture* a, const Texture* b) { return a->bytes > b->bytes; };
+        const auto largest = [&](std::vector<const Texture*>& list, size_t n) {
+            if (diag_old) std::sort(list.begin(), list.end(), larger);
+            else std::partial_sort(list.begin(), list.begin() + (ptrdiff_t)std::min(n, list.size()), list.end(), larger);
+        };
         uint64_t astc_b = 0, rt_b = 0, other_b = 0, recent_b = 0, baked_b = 0;
         size_t baked_n = 0;
         std::vector<const Texture*> big, baked;
@@ -6062,17 +8711,17 @@ void texture_frame(uint64_t completed) {
                 if (!t->released) baked_n++, baked_b += t->bytes;
                 const int k = t->bytes <= (64u << 10) ? 0 : t->bytes <= (256u << 10) ? 1 : t->bytes <= (1u << 20) ? 2 : 3;
                 bucket_n[k]++, bucket_b[k] += t->bytes, bucket_rel[k] += t->released;
-                baked.push_back(t);
+                if (log_baked || diag_old) baked.push_back(t);
             }
             big.push_back(t);
         }
-        if (getenv("RX_VK_LOG_BAKED")) {   // (what the textures drawn in one frame are: by size, finalized or not)
+        if (log_baked) {   // (what the textures drawn in one frame are: by size, finalized or not)
             logf("vk: drawn in one frame: <=64 KB %zu (%llu KB, %zu finalized), <=256 KB %zu (%llu KB, %zu), <=1 MB %zu "
                  "(%llu KB, %zu), <=4 MB %zu (%llu KB, %zu)", bucket_n[0], (unsigned long long)(bucket_b[0] >> 10),
                  bucket_rel[0], bucket_n[1], (unsigned long long)(bucket_b[1] >> 10), bucket_rel[1], bucket_n[2],
                  (unsigned long long)(bucket_b[2] >> 10), bucket_rel[2], bucket_n[3], (unsigned long long)(bucket_b[3] >> 10),
                  bucket_rel[3]);
-            std::sort(baked.begin(), baked.end(), [](const Texture* a, const Texture* b) { return a->bytes > b->bytes; });
+            largest(baked, 10);
             for (size_t i = 0; i < baked.size() && i < 10; i++) {
                 const Texture* t = baked[i];
                 logf("vk:   one frame: #%u %#llx %ux%ux%u x%u levels %u NVN %#x %llu KB, written at %llu, made at %llu, last "
@@ -6082,7 +8731,7 @@ void texture_frame(uint64_t completed) {
                      t->first_render_frame ? " rendered" : " copied or stored");
             }
         }
-        std::sort(big.begin(), big.end(), [](const Texture* a, const Texture* b) { return a->bytes > b->bytes; });
+        largest(big, 8);
         logf("vk: textures: decoded ASTC %llu MB, rendered %llu MB (%zu drawn in one frame, kept: %llu KB), other %llu MB; "
              "used in the last 8 presents %llu MB", (unsigned long long)(astc_b >> 20), (unsigned long long)(rt_b >> 20),
              baked_n, (unsigned long long)(baked_b >> 10), (unsigned long long)(other_b >> 20),
@@ -6117,6 +8766,7 @@ void texture_frame(uint64_t completed) {
              verify_dim().second, checked, changed, missed);
     }
     warm_known = known, warm_used = used, warm_allowed = allowed, warm_budget = budget;   // ((Triforce) tex_warm.h: the room there is)
+    warm_list_save_due();   // ((Triforce, 11-22, TEX-23) the list of what was drawn, when it changed)
     texture_sweep(completed, total_bytes <= budget, budget, evict_to, known, used, allowed, false, hold_to, rule_to);
 }
 
@@ -6181,7 +8831,7 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
     }
     uint64_t longest = 0;
     for (const Texture* t : by_start) longest = std::max(longest, t->guest_size);
-    std::vector<Texture*> gone;
+    std::unordered_set<Texture*> gone;   // ((Triforce) a set: the sweep below looked each texture up in a list
     // (over the budget, what goes has gone unused for RX_VK_EVICT_MIN_UNUSED frames, 60 by default; it was 8. On an
     // 8 GB laptop card the VRAM sits at the driver's limit, the budget shrinks and this runs every 10 frames: with 8,
     // ~300 textures in a few minutes of Kokiri Forest were evicted and made again, all of them within 60 frames (200
@@ -6201,6 +8851,25 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
             if (o->second != tex && o->second->last_written > tex->last_frame) return true;
         return false;
     };
+    // ((Triforce, 11-21, the performance audit's TEX-76, after Source B's) and a depth target of one level and layer that a
+    // newer target of another size, at the same start and of the same format, was drawn over since its last use: a character's
+    // shadow map of the size before. It goes once unused for RX_VK_SLOT_RETIRE presents (16), not the sweep's 120; with
+    // nothing written back, as any drawn-over one (drawn_over is true of it). slot_retire.h has the rule; 0: as before)
+    static const uint64_t retire_wait = slot_retire::wait(getenv("RX_VK_SLOT_RETIRE"));
+    static uint64_t st_slot_retired;
+    const auto slot_target = [](const Texture* t) {
+        return slot_retire::Target{t->gpu_written, (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, t->levels, t->layers, t->depth,
+                                   t->nvn_format, t->width, t->height, t->last_frame, t->last_written};
+    };
+    const auto slot_retired = [&](const Texture* tex) {
+        if (!retire_wait || !tex->gpu_written || frame_no - tex->last_frame < retire_wait) return false;
+        const slot_retire::Target old = slot_target(tex);
+        auto [a, e] = by_gpu.equal_range(tex->gpu);
+        for (auto o = a; o != e; ++o)
+            if (o->second != tex && slot_retire::retired_by(old, slot_target(o->second), frame_no - tex->last_frame, retire_wait))
+                return true;
+        return false;
+    };
     // (hookshot-amd) a render target of one level and layer whose storage another render target drew over from another start
     // after its last use (target_overlap.h): the transient targets above. Its texels are gone from that memory on the console too
     const auto drawn_over_shifted = [&](const Texture* tex) {
@@ -6210,6 +8879,19 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
         const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
         auto it = std::lower_bound(by_start.begin(), by_start.end(), lo > longest ? lo - longest : 0,
                                    [](const Texture* t, uint64_t g) { return t->gpu < g; });
+        // ((Triforce, 11-21, the performance audit's TEX-30, after Source A's) the others' parts added up, each byte once: one
+        // drawn over at its head by one target and at its tail by another, each under an eighth, goes too (target_overlap.h
+        // ShiftedOver; by_start is in the order of the starts). RX_VK_DEAD_SUM=0: one by one, as before)
+        static const bool dead_sum = !(getenv("RX_VK_DEAD_SUM") && !atoi(getenv("RX_VK_DEAD_SUM")));
+        if (dead_sum) {
+            target_overlap::ShiftedOver over{lo, hi, tex->last_frame};
+            for (; it != by_start.end() && (*it)->gpu < hi; ++it) {
+                if (*it == tex) continue;
+                over.add((*it)->gpu, (*it)->gpu + (*it)->guest_size, (*it)->last_written);
+                if (over.an_eighth()) return true;
+            }
+            return false;
+        }
         for (; it != by_start.end() && (*it)->gpu < hi; ++it)
             if (*it != tex && target_overlap::shifted_over(lo, hi, tex->last_frame, (*it)->gpu, (*it)->gpu + (*it)->guest_size,
                                                            (*it)->last_written))
@@ -6219,8 +8901,11 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
     // (the transient targets: a frame's own, not sampled again, their storage drawn over by another since. 16 frames left
     // ~500 MB of them in Hyrule Castle Town's market at 20 fps (59 768 x 432 RGBA16F, 135 384 x 384, 41 1536 x 864 at a
     // time), VRAM at the driver's limit; the GPU's own use is checked below (last_value). RX_VK_DEAD_MIN_UNUSED=<frames>, 3)
+    // ((Triforce, 11-21, TEX-30, after Source A's) 1 when not set: of the target images made new, four in five had last
+    // frame's one of their shape still alive and waiting out its three presents. The one drawn over since its last use is
+    // dead after one; the GPU's own use (last_value) and the written-after-last-use test are as they were. =3: as before)
     static const uint64_t dead_min_unused =
-        getenv("RX_VK_DEAD_MIN_UNUSED") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_DEAD_MIN_UNUSED"))) : 3;
+        getenv("RX_VK_DEAD_MIN_UNUSED") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_DEAD_MIN_UNUSED"))) : 1;
     // (hookshot) a small texture the GPU drew in one frame that the game has finalized, with nothing drawn over its storage
     // since: the game may make a texture over that storage again and sample it without drawing it. OoT's terrain does that with its
     // tiles' 260 x 260 RG8 normal maps: drawn when a chunk comes in, finalized when it goes out of range, made again and sampled as
@@ -6231,9 +8916,30 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
     // may have put other things there since, and a write-back over scene data once crashed it)
     static const uint64_t keep_finalized_max =
         (uint64_t)(getenv("RX_VK_KEEP_FINALIZED_MB") ? std::max(0, atoi(getenv("RX_VK_KEEP_FINALIZED_MB"))) : 512) << 20;
+    // ((Triforce, 11-21, the performance audit's TEX-43, after Source A's) One of them whose storage the game has written over
+    // since (three quarters of it or more by the CPU since the release, finalized_obsolete.h): its image holds nothing that
+    // memory holds on the console. Within the budget the pass lets go of nothing the GPU did not draw over, and these were
+    // never drawn over by a target: the game's own writes to that memory kept every one for good, about 200 render target
+    // images an hour in players' logs, with the blocks they pin. It goes whatever the budget says, as one drawn over, and
+    // is not counted among the kept. RX_VK_KEEP_OBSOLETE=1: kept, as before)
+    static const bool keep_obsolete = finalized_obsolete::keep(getenv("RX_VK_KEEP_OBSOLETE"));
+    static uint64_t st_obsolete_n, st_obsolete_bytes;
+    const auto obsolete = [&](const Texture* tex) {
+        if (keep_obsolete || !finalized_obsolete::candidate(tex->released, tex->gpu_written, tex->gpu, tex->guest_size)) return false;
+        if (!tex->obsolete && finalized_obsolete::due(frame_no, tex->obsolete_checked)) {
+            static thread_local Ranges written;
+            written.clear();
+            tex->obsolete_checked = frame_no;
+            memory_written_runs(tex->guest, tex->guest_size, tex->release_gen, written, true);   // (as texture_dirty's, same_ok)
+            uint64_t sum = 0;
+            for (const auto& r : written) sum += r.second - r.first;
+            tex->obsolete = finalized_obsolete::rewritten(sum, tex->guest_size);
+        }
+        return tex->obsolete;
+    };
     const auto keep_finalized = [&](const Texture* tex) {
         if (!keep_finalized_max || !tex->gpu_written || !tex->released || !tex->first_written ||
-            tex->first_written != tex->last_written || tex->bytes > (4ull << 20))
+            tex->first_written != tex->last_written || tex->bytes > (4ull << 20) || obsolete(tex))
             return false;
         const auto g = gpu_owned.find(tex->gpu);   // (its storage's range still the one the GPU drew it in)
         if (g == gpu_owned.end() || g->second.first != tex->gpu + std::max<uint64_t>(tex->guest_size, 1)) return false;
@@ -6272,6 +8978,10 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
     // batches (flush_textures), not one submission and one wait each: a sweep of 500 at a scene load stalled for seconds
     struct Evict { Texture* tex; bool flush, shifted; };
     std::vector<Evict> evict;
+    // ((Triforce) and of them the ones whose write-back waits: a read-back is still on the GPU, its wait timed out. They stay, their
+    // texels in their images, for a later pass once the read-back's fence signals; evicted now, they went with no copy and were
+    // made again empty)
+    std::unordered_set<const Texture*> flush_later;
     uint64_t pending_bytes = 0;   // (chosen below, their bytes not yet off total_bytes)
     size_t live_chosen = 0;       // ((Triforce) and of them the live ones, not render targets drawn over since: press.step)
     std::vector<uint64_t> went_keys;   // ((Triforce) and those the live line let go: the come-back pause)
@@ -6285,8 +8995,8 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
             if (too_young(last)) break;
             if (tex->last_value > completed) continue;
             const bool shifted = drawn_over_shifted(tex);
-            if (age60(frame_no - last) < need_unused && !shifted) continue;
-            if (shifted || drawn_over(tex)) hold_dead += tex->bytes + tex->pad;
+            if (age60(frame_no - last) < need_unused && !shifted && !slot_retired(tex)) continue;   // ((Triforce, 11-21, TEX-76))
+            if (shifted || drawn_over(tex) || obsolete(tex)) hold_dead += tex->bytes + tex->pad;
         }
     // (Triforce, 11-12) What the game has let go goes first while VRAM is short. At an area's arrival the textures of the area
     // left stayed until a rule asked for room, which was after the new area's had come in: those took new blocks, the old ones
@@ -6328,7 +9038,14 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
             break;
         const bool shifted = drawn_over_shifted(tex);
         const bool gone_early = let_go_short && tex->let_go && !tex->gpu_written && let_go_due(tex);
-        if (age60(frame_no - last) < need_unused && !shifted && !gone_early) continue;   // (younger: only a dead transient target goes)
+        // (younger: only a dead transient target goes, (Triforce, 11-21, TEX-76) or a depth target another size replaced)
+        const bool young = age60(frame_no - last) < need_unused;
+        const bool retired = young && !shifted && !gone_early && slot_retired(tex);
+        if (young && !shifted && !gone_early && !retired) continue;
+        if (retired && (++st_slot_retired & (st_slot_retired - 1)) == 0)   // (the 1st, 2nd, 4th, ...)
+            logf("vk: depth targets another size replaced at their start, let go %llu presents after their last use: %llu so far "
+                 "(the last #%u %ux%u; RX_VK_SLOT_RETIRE=0: after the sweep's own wait, as before)",
+                 (unsigned long long)retire_wait, (unsigned long long)st_slot_retired, tex->id, tex->width, tex->height);
         if (tex->last_value > completed) continue;
         // (nor what the GPU wrote and the game still has: the image is its only copy, and one made again over that
         // storage started empty or from stale memory: a sky or course texture drawn once, garbage from then on.
@@ -6341,7 +9058,9 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
         // RX_VK_KEEP_RENDERED_OVER=1: only past what it allows, as before)
         static const bool keep_over_only = getenv("RX_VK_KEEP_RENDERED_OVER") != nullptr;
         const uint64_t keep_rendered = keep_rendered::presents(known, used, allowed, keep_over_only);
-        const bool overwritten = shifted || drawn_over(tex);   // (above)
+        // (above; (Triforce, 11-21, TEX-43) or a finalized one whose storage the CPU has rewritten: obsolete, above)
+        const bool stale = obsolete(tex);
+        const bool overwritten = shifted || drawn_over(tex) || stale;
         // ((Triforce) a pass over the budget lets go of press.step live textures at most (64; by live use, tex_pressure.h), the
         // rest at the next look, two presents on: at the Market's arrival after a tour one pass took 134 to 645 at once, each made
         // again within seconds. Not the render targets drawn over since: nothing comes back for them)
@@ -6400,6 +9119,13 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
         static const bool no_flush = getenv("RX_VK_EVICT_NO_FLUSH") != nullptr;
         evict.push_back({tex, !no_flush && !overwritten && tex->gpu_written && !tex->released && flushable(*tex), shifted});
         pending_bytes += tex->bytes + tex->pad;
+        if (stale && !shifted && !drawn_over(tex)) {   // ((Triforce, 11-21, TEX-43) what went for that alone: the 1st, 2nd, 4th, ...)
+            st_obsolete_bytes += tex->bytes + tex->pad;
+            if ((++st_obsolete_n & (st_obsolete_n - 1)) == 0)
+                logf("vk: finalized textures the GPU drew, their storage rewritten by the game since: %llu let go so far (%llu KB; "
+                     "the last #%u %ux%u NVN %#x; RX_VK_KEEP_OBSOLETE=1: kept, as before)", (unsigned long long)st_obsolete_n,
+                     (unsigned long long)(st_obsolete_bytes >> 10), tex->id, tex->width, tex->height, tex->nvn_format);
+        }
         if (by_hold && !overwritten) hold_live += tex->bytes + tex->pad;
         if (!overwritten) live_chosen++;
         if (!sweep && !overwritten && press.live && !press.held && come_back_on())   // ((Triforce) for the come-back pause, above)
@@ -6413,6 +9139,31 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
         for (uint64_t k : went_keys) come_back.went(k, frame_no);
         come_back_noted.store(true, std::memory_order_relaxed);
     }
+    // ((Triforce, 11-22, the performance audit's TEX-R404, after Source A's) a write-back is left out when another image the
+    // GPU drew overlaps the texture's storage and was drawn in a later frame than the texture's own last drawing: the game
+    // draws its HUD labels inside the storage of a 1920 x 1080 target it no longer uses, drawn_over sees only an image of
+    // the same start, and the target's old texels landed over the labels, which were then uploaded from them as noise. The
+    // texture goes all the same, and its bookkeeping below is as it was. evict_reason.h has the rule.
+    // RX_VK_EVICT_STALE_FLUSH=1: written back, as before)
+    static const bool stale_flush = evict_reason::flush_stale(getenv("RX_VK_EVICT_STALE_FLUSH"));
+    static uint64_t st_stale_skipped;
+    if (!stale_flush) {
+        std::vector<evict_reason::Candidate> cands;
+        for (size_t i = 0; i < evict.size(); i++)
+            if (evict[i].flush && evict[i].tex->guest_size)
+                cands.push_back({evict[i].tex->gpu, evict[i].tex->gpu + evict[i].tex->guest_size, i, evict[i].tex, 0});
+        if (!cands.empty()) drawn_others(cands);
+        for (const evict_reason::Candidate& c : cands) {
+            const Texture* tex = evict[c.index].tex;
+            if (!evict_reason::write_back_stale(tex->last_written, c.newest)) continue;
+            evict[c.index].flush = false;
+            if (++st_stale_skipped <= 20)
+                logf("vk: texture #%u %#llx %ux%u the GPU last drew in frame %llu goes without its write-back: another image was "
+                     "drawn over its storage in frame %llu (%llu so far; RX_VK_EVICT_STALE_FLUSH=1: written back, as before)",
+                     tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, (unsigned long long)tex->last_written,
+                     (unsigned long long)c.newest, (unsigned long long)st_stale_skipped);
+        }
+    }
     {   // (the write-backs: batches of up to 64 textures or ~512 MB of staging memory, each one submission and one wait)
         std::vector<Flush> batch;
         uint64_t batch_bytes = 0;
@@ -6420,9 +9171,14 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
             if (batch.empty()) return;
             flush_textures(batch);
             for (const Flush& f : batch)
-                if (f.ok) {
+                if (f.busy) {
+                    flush_later.insert(f.t);
+                } else if (f.ok) {
                     static std::atomic<int64_t> flushed{0};
-                    if (++flushed % 50 == 1) logf("vk: textures the GPU drew, written back into their memory before eviction: %lld so far", (long long)flushed.load());
+                    if (++flushed % 50 == 1)
+                        logf("vk: textures the GPU drew, written back into their memory before eviction: %lld so far (%llu not: "
+                             "another image drawn over their storage since)", (long long)flushed.load(),
+                             (unsigned long long)st_stale_skipped);
                 }
             batch.clear();
             batch_bytes = 0;
@@ -6458,6 +9214,7 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
     }
     for (const Evict& e : evict) {   // (and each one's bookkeeping and its end, as before)
         Texture* tex = e.tex;
+        if (flush_later.count(tex)) continue;   // ((Triforce) above: it stays)
         if (e.shifted) n_dead++, b_dead += tex->bytes, shifted_now++;
         watch_tex(tex, "evicted");
         if (!tex->gpu_written && tex->uploaded && !remade_skip_old()) {   // (above: made again, it is uploaded from memory)
@@ -6473,17 +9230,26 @@ void texture_sweep(uint64_t completed, bool sweep, uint64_t budget, uint64_t evi
         }
         destroy_later(*tex);
         forget_gpu(tex);
-        gone.push_back(tex);
+        gone.insert(tex);
     }
     for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {
-        auto g = std::find(gone.begin(), gone.end(), it->second.get());
-        if (g != gone.end()) {
-            gone.erase(g);
-            it = textures.erase(it);
-        } else {
-            ++it;
-        }
+        if (gone.erase(it->second.get())) it = textures.erase(it);
+        else ++it;
     }
+    // ((Triforce, 11-21, TEX-30, after Source A's) a render target's image the GPU is done with goes to the pool now, not at
+    // the next present's texture_frame: a target made in this present's recording takes it, where it made a new image and
+    // the pool got this one a present late. Not while a compaction pass is open (nothing is freed or moved then), and the
+    // pool's own bound is kept by its trim, next present. RX_VK_DEAD_POOL_NOW=0: at the next present, as before)
+    static const bool dead_pool_now = !(getenv("RX_VK_DEAD_POOL_NOW") && !atoi(getenv("RX_VK_DEAD_POOL_NOW")));
+    if (dead_pool_now && !compact.in_pass)
+        for (auto it = dead.begin(); it != dead.end();) {
+            if (it->pool_key && it->value <= completed) {
+                pool_put(*it);
+                it = dead.erase(it);
+            } else {
+                ++it;
+            }
+        }
     if (n_dead && frame_no >= dead_logged_at + 600) {   // (the dead transient targets let go so far, every 600 presents)
         dead_logged_at = frame_no;
         logf("vk: render targets drawn over from another start, let go: %llu so far (%llu MB)", (unsigned long long)n_dead,
@@ -6544,7 +9310,13 @@ void texture_log_guest(const Texture* t) {
 }
 
 void texture_released(const nvn_tex* t) {
+    texture_released_at(t, memory_generation());   // ((Triforce, 11-22, MEM-85) the generation now, as before)
+}
+/// ((Triforce, 11-22, the performance audit's MEM-85) gen: the write generation the release counts from (release_gen): the
+/// generation now, or with RX_VK_RELEASE_QUEUE the one of the game's call, the release being applied later (release_queue.h)
+void texture_released_at(const nvn_tex* t, WriteGen gen) {
     if (!t) return;
+    if (astc_reuse_mode() != astc_reuse::kOff) reuse_released(t);   // ((Triforce, 11-21, TEX-14) its decoded ASTC may serve again)
     auto [a, b] = by_gpu.equal_range(t->gpu);
     for (auto it = a; it != b; ++it) it->second->let_go = std::max<uint64_t>(frame_no, 1);   // (texture_sweep: first to go while VRAM is short)
     // (Triforce, a lab switch, off: RX_VK_RELEASE_OWN=1 finalizes only the image the released texture has, NX2navi's rule
@@ -6579,7 +9351,8 @@ void texture_released(const nvn_tex* t) {
                 }
                 continue;
             }
-            it->second->released = true, it->second->release_gen = memory_generation();
+            it->second->released = true, it->second->release_gen = gen;
+            it->second->obsolete = false, it->second->obsolete_checked = 0;   // ((Triforce, 11-21, TEX-43) looked at afresh)
             watch_tex(it->second, "finalized");
             static int logged;   // (a big one: the course maps' kind)
             if (it->second->bytes >= (32ull << 20) && logged++ < 40)
@@ -6692,6 +9465,27 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
         auto [a, b] = by_gpu.equal_range(t->gpu);
         for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0;
     }
+}
+
+/// ((Triforce) RX_VK_TEX_PIPES_AHEAD) The texture converters' pipelines made now, before the game, on the caller's thread (their
+/// ready functions are not thread-safe: nothing uploads while this runs). The ASTC decoder and the BC encoder only where the GPU
+/// does not sample ASTC: elsewhere no upload asks for them. Logged before it starts: a driver that crashes in here is named
+void texture_pipelines_warm() {
+    if (!tex_pipes_ahead()) return;
+    static bool done = false;
+    if (done) return;
+    done = true;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(dev.physical, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &fp);
+    const bool astc_native = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    logf("vk: the texture converters' pipelines made before the game (RX_VK_TEX_PIPES_AHEAD=0: at their first upload)");
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool astc = !astc_native && astc_ready(), bc = !astc_native && bc_ready();
+    const bool unswizzle = unswizzle_ready(), back = swizzle_back_ready();
+    logf("vk: texture converters ready in %.1f ms: ASTC decoder %s, BC encoder %s, unswizzle %s, swizzle back %s",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+         astc_native ? "not needed" : astc ? "yes" : "no", astc_native ? "not needed" : bc ? "yes" : "no", unswizzle ? "yes" : "no",
+         back ? "yes" : "no");
 }
 
 } // namespace mkwvk

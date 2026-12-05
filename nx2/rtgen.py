@@ -35,6 +35,17 @@ void a64_poll_cur(void);
 #define A64_POLL(c) ((void)0)
 #endif"""
 
+# (Triforce, 11-22, the performance audit's LIFT-47, after Source B's) what a DMB of the load or the store kind is in code
+# lifted with A64_DMB_LIGHT=1 (nx2/insn.py dmb_light). x86-64 orders loads with loads, loads with later stores and stores
+# with stores itself; the empty asm with a "memory" clobber keeps the compiler from moving or merging guest accesses across
+# it (a C11 fence alone would not order the plain accesses), and no instruction is emitted. Any other host: the full fence.
+DMB_LDST = r"""
+#if defined(__x86_64__)
+#define A64_DMB_LDST() __asm__ __volatile__("" ::: "memory")
+#else
+#define A64_DMB_LDST() recomp_barrier()
+#endif"""
+
 ADDR64 = r"""#ifndef A64_ADDR64
 #define A64_ADDR64 1   /* (nx2/rtgen.py: 64-bit guest window) */
 #endif
@@ -61,7 +72,20 @@ MARK_NATIVE_64 = r"""extern uint8_t a64_dirty[A64_DIRTY_PAGES];
 /* (Tried 2026-10-21: reading a mark first and writing it only when clear, against cache lines moving between cores:
    game threads +1.1 ms a frame, the code 18 MB bigger. Not kept.) */
 #define A64_DIRTY_AT(a) (((uint64_t)(a) >> 12) & (A64_DIRTY_PAGES - 1))
-#ifdef A64_MARK_ONE   /* (triforce, build.py RX_MARK_ONE=1: the first byte's page alone. The collection takes a mark as "this page
+#if defined(A64_MARK_BITMAP)
+/* ((Triforce) build.py RX_MARK_BITMAP=1, host/mark_bitmap.c) only a store that starts on a GPU page marks: a bit per page,
+   set by the host when a GPU mapping is made, and for the page before it too, so that a store crossing into a mapping from
+   the page before is caught by its first byte; read-only on the store path. The marks themselves are as without it */
+extern uint8_t a64_gpu_pages[A64_DIRTY_PAGES / 8];
+#define A64_GPU_PAGE(a) ((a64_gpu_pages[A64_DIRTY_AT(a) >> 3] >> (A64_DIRTY_AT(a) & 7)) & 1)
+#ifdef A64_MARK_ONE
+#define A64_MARK(a, n) (A64_GPU_PAGE(a) ? (void)__atomic_store_n(&a64_dirty[A64_DIRTY_AT(a)], 1, __ATOMIC_RELEASE) : (void)0)
+#else
+#define A64_MARK(a, n) (A64_GPU_PAGE(a) ? \
+                        (void)(__atomic_store_n(&a64_dirty[A64_DIRTY_AT(a)], 1, __ATOMIC_RELEASE), \
+                               __atomic_store_n(&a64_dirty[A64_DIRTY_AT((a) + (n) - 1)], 1, __ATOMIC_RELEASE)) : (void)0)
+#endif
+#elif defined(A64_MARK_ONE)   /* (triforce, build.py RX_MARK_ONE=1: the first byte's page alone. The collection takes a mark as "this page
                          and the next", host/rx_backend.c collect_in: a store of up to 4 KB reaches no further) */
 #define A64_MARK(a, n) (__atomic_store_n(&a64_dirty[A64_DIRTY_AT(a)], 1, __ATOMIC_RELEASE))
 #else
@@ -73,7 +97,7 @@ SUBST = {
     "a64.h": [
         (THREAD, THREAD.replace("\n} GuestContext;", "\n    uint32_t poll;              "
                                 "/* (nx2/rtgen.py) interrupt request: A64_POLL clears it and calls a64_poll_cur when set */\n} GuestContext;")),
-        (RET_MISMATCH, RET_MISMATCH + POLL_DECL),
+        (RET_MISMATCH, RET_MISMATCH + POLL_DECL + DMB_LDST),
         ("#define A64_PTR(a) (A64_MEM + (uint32_t)(a))", ADDR64),
         (MARK_NATIVE, MARK_NATIVE_64),
     ],

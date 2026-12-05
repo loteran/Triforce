@@ -7,6 +7,7 @@
 // top of each file in third_party/fidelityfx-sdk/shaders). They are written out here in the SDK's
 // order rather than derived, because getting one wrong is a validation error at best and a wrong
 // picture at worst. vk_fsr3.cpp does the same for the upscaler and this file follows its shape.
+#include <atomic>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -18,7 +19,9 @@
 
 #include <utility>
 
+#include "framegen_rows.h"   // ((Triforce) the Frame generation by row: by_applies, BY_FSR3)
 #include "vk_dlssg.h"
+#include "vk_ffx_fg.h"   // ((linux fork) not while AMD's library makes the frames through its swapchain: frames_wanted)
 #include "vk_fsr3fi.h"
 #include "vk_menu.h"    // (the Frame generation row)
 #include "vk_gprof.h"   // (RX_VK_PASS_TIMING: a span per pass, so the report names them)
@@ -42,6 +45,10 @@
 #include "shaders/fsr3_of_prepare_luma_comp_spv.h"
 #include "shaders/fsr3_of_scale_optical_flow_v5_comp_spv.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+
+namespace mkwvk {
+extern std::atomic<bool> present_native_pq;   // (vk_replay.cpp: the game's picture is HDR10 codes, HDR Native)
+}
 
 namespace mkwvk::fsr3fi {
 namespace {
@@ -191,7 +198,9 @@ struct Constants {
     uint32_t back_buffer_transfer_function;
     float min_max_luminance[2];
     float tan_half_fov;
-    int32_t pad1;
+    /// (Triforce) AMD's _pad1: the made frame's place between the frame before (0) and this one (1), which the patched
+    /// passes read (scripts/fsr3_shaders.py FI_PATCHES; AMD's own fix it at 0.5)
+    float interpolation_t;
     float jitter[2];
     float motion_vector_scale[2];
 };
@@ -231,13 +240,18 @@ static_assert(sizeof(OfSpdConstants) == 32, "cbOF_SPD must match the SDK's layou
 
 // ---- state ----
 
-constexpr uint32_t kMaxMade = 1;        ///< one midpoint frame between two of the game's (vk_fsr3fi.h)
+constexpr uint32_t kMaxMade = kFsr3fiMaxMade;   ///< made frames between two of the game's (vk_fsr3fi.h)
+/// (Triforce) cbFI's dispatchFlags bit the patched interpolation reads: the HUD kept where it is (scripts/fsr3_shaders.py
+/// FI_PATCHES, KeepStaticPixels). AMD's own bits are 0 to 2, its debug views, which this backend never sets
+constexpr uint32_t kKeepStatic = 1u << 16;
+/// (Triforce) And the bit that says the colour's alpha marks the HUD (Inputs::hud_mask; HudMaskInAlpha in the patched
+/// passes): the HUD known, not guessed
+constexpr uint32_t kHudMask = 1u << 17;
 constexpr uint32_t kOfLevels = 7;       ///< advancedAlgorithmIterations in ffx_opticalflow.cpp
 constexpr uint32_t kOfBlockSize = 8;    ///< opticalFlowBlockSize, likewise
 constexpr uint32_t kPyramidMips = 13;   ///< the mip UAVs the two inpainting pyramid passes declare
 constexpr uint32_t kScdHistogramWidth = 256 * (3 * 3);   ///< HistogramBins * HistogramsPerDim^2
 constexpr uint32_t kCountersBytes = 16;  ///< two uints, rounded up: COUNTER_SPD and the reset index
-constexpr uint32_t kUniformFrames = 4;   ///< (more than the swapchain's images in flight)
 
 struct Pipeline {
     VkDescriptorSetLayout set = VK_NULL_HANDLE;
@@ -297,21 +311,19 @@ struct State {
 
     uint32_t width = 0, height = 0, render_width = 0, render_height = 0;
     VkFormat present_format = VK_FORMAT_UNDEFINED;
-    uint32_t ready = 0;                  ///< how many of `made` exist
+    bool sized = false;                  ///< the images but `made` exist, at the sizes above
+    uint32_t ready = 0;                  ///< how many of `made` exist (as many as a set has asked for: ensure_made)
+    uint32_t general = 0;                ///< made[0..general) are in GENERAL; those after, made since, are not yet
     uint32_t flow_width[kOfLevels]{}, flow_height[kOfLevels]{};
 
-    // The uniform buffer the four constant blocks are written into, with a set of slots per frame in
-    // flight so writing one frame cannot disturb a frame still being read.
-    VkBuffer uniforms = VK_NULL_HANDLE;
-    VmaAllocation uniforms_memory = nullptr;
-    void* uniforms_mapped = nullptr;
+    // Constant block layout; storage belongs to each recording, not a fixed frame ring.
     VkDeviceSize slot_fi = 0, slot_pyramid = 0, slot_of = 0, slot_of_spd = 0, frame_stride = 0;
-    uint32_t uniform_frame = 0;
 
     uint32_t parity = 0;
     int32_t of_frame_index = 0;
     bool first_frame = true;
     uint64_t sequence = 0;               ///< Inputs::sequence of the frame kept as the previous source
+    bool hudless = false;                ///< the previous source was a HUD-less colour (Inputs::present)
     bool in_general = false;             ///< the UNDEFINED -> GENERAL barriers have been recorded
 };
 
@@ -320,17 +332,27 @@ State g;
 constexpr VkImageSubresourceRange ALL_LEVELS{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS,
                                              0, 1};
 
-/// The made frame of Frame generation at 2x by this backend: RX_VK_FSR_FG=1 (opt-in). Without it the renderer's own blend
-/// makes it, as at 3x and more. FSR 3.1's interpolation has no HUD-less colour here (the game draws its HUD into the same
-/// picture), so it moved the HUD with the scene: smeared HUD, a ghost trail behind Link, a see-through rectangle, at 2x only
-/// (#1635 and seven duplicates, 2026-11-10). RX_VK_FSR_FG=1 asks for it over the row, =0 never.
+/// The made frames of Frame generation by this backend: the Frame generation by row at AMD FSR 3.1 (opts.fg_by, framegen_rows.h
+/// BY_FSR3; the renderer's own blend by default, as before). RX_VK_FSR_FG=1 asks for it over the row, =0 never. It was 2x alone
+/// (RX_VK_FSR_FG=1) while it moved the HUD with the scene, as this game draws its HUD into the same picture: smeared HUD, a
+/// ghost trail behind Link, a see-through rectangle. The patched passes make any multiplier's frames and keep the HUD where it
+/// is (kKeepStatic, kHudMask, and the picture before the HUD: vk_framegen.cpp hud_source; RX_VK_FSR_FG_HUD=0: AMD's as they were)
 uint32_t asked() {
     static const int env = []() {
         const char* e = getenv("RX_VK_FSR_FG");
         return e && *e ? std::max(0, atoi(e)) : -1;
     }();
     if (env >= 0) return env ? 1u : 0u;
-    return 0u;   // (opt-in: the renderer's own blend at 2x, see above)
+    return opts.fg_by == framegen_rows::BY_FSR3 ? 1u : 0u;
+}
+
+/// kKeepStatic, unless RX_VK_FSR_FG_HUD=0 (AMD's passes, the HUD moved with the scene: for an A/B)
+uint32_t keep_static_flag() {
+    static const bool off = []() {
+        const char* e = getenv("RX_VK_FSR_FG_HUD");
+        return e && *e && atoi(e) == 0;
+    }();
+    return off ? 0u : kKeepStatic;
 }
 
 /// A memory dependency over the whole queue, in the synchronization2 form this renderer loads.
@@ -344,8 +366,10 @@ void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAcce
     vkCmdPipelineBarrier2(cmd, &di);
 }
 
-// (images of an earlier size, freed once the presents that may still read them are done: texture_frame_no)
-std::vector<std::pair<uint64_t, Image>> dead;
+// Images of an earlier size, released only after their GPU uses complete: a few presents on (texture_frame_no) and once the
+// timeline has passed the value that followed the work recorded with them (vk_retirement_value; never at 0)
+struct Dead { uint64_t frame; uint64_t value; Image image; };
+std::vector<Dead> dead;
 
 void destroy_now(Image& t) {
     for (VkImageView v : t.levels) vkDestroyImageView(dev.device, v, nullptr);
@@ -354,17 +378,17 @@ void destroy_now(Image& t) {
     t = Image{};
 }
 
-/// An image let go: destroyed a few presents on, as work recorded with it may still be in flight
+/// Retain every view and its image until a later submission covers the old recordings.
 void drop_image(Image& t) {
-    if (t.image) dead.push_back({texture_frame_no(), std::move(t)});
+    if (t.image) dead.push_back({texture_frame_no(), vk_retirement_value(), std::move(t)});
     t = Image{};
 }
 
 void free_dead() {
-    const uint64_t now = texture_frame_no();
+    const uint64_t now = texture_frame_no(), done = vk_timeline_completed();
     for (size_t i = 0; i < dead.size();) {
-        if (now - dead[i].first > 4) {
-            destroy_now(dead[i].second);
+        if (now - dead[i].frame > 4 && dead[i].value && done >= dead[i].value) {
+            destroy_now(dead[i].image);
             dead[i] = std::move(dead.back());
             dead.pop_back();
         } else {
@@ -536,11 +560,9 @@ bool features_supported() {
     return true;
 }
 
-/// The uniform buffer the four constant blocks are written into: host visible and mapped, with a set
-/// of slots per frame in flight. cbOF gets one slot per pyramid level plus one for the passes before
-/// the pyramid, because the flow walks its levels from the top down and each level's dispatches read
-/// a block that names the level they are on.
-bool make_uniforms() {
+/// Aligned constant block offsets; the recording supplies storage for each evaluation.
+/// Optical flow keeps a distinct block per pyramid level, plus the block for passes before the pyramid.
+void make_uniform_layout() {
     const VkDeviceSize align =
         std::max<VkDeviceSize>(dev.props.limits.minUniformBufferOffsetAlignment, 16);
     const auto round_up = [align](VkDeviceSize n) { return (n + align - 1) / align * align; };
@@ -548,9 +570,8 @@ bool make_uniforms() {
     g.slot_pyramid = round_up(sizeof(PyramidConstants));
     g.slot_of = round_up(sizeof(OfConstants));
     g.slot_of_spd = round_up(sizeof(OfSpdConstants));
-    g.frame_stride = g.slot_fi + 2 * g.slot_pyramid + (kOfLevels + 1) * g.slot_of + g.slot_of_spd;
-    return create_buffer(g.frame_stride * kUniformFrames, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true,
-                         g.uniforms, g.uniforms_memory, &g.uniforms_mapped);
+    // (a cbFI for each made frame: they differ in its interpolation_t)
+    g.frame_stride = kMaxMade * g.slot_fi + 2 * g.slot_pyramid + (kOfLevels + 1) * g.slot_of + g.slot_of_spd;
 }
 
 /// Records one pass: its descriptors pushed at the binding numbers its GLSL fixes them to, then the
@@ -675,15 +696,38 @@ bool capable() {
 }
 
 uint32_t frames_wanted() {
-    // (the row first: a device is not asked anything, and nothing is logged, while frame generation is not at 2x.
-    // (Triforce, FG-6) It was not read: with RX_VK_FSR_FG=1 and the row Off, FSR 3.1's inputs were made every frame and its
-    // upscale moved after the bloom for frames nothing was made for. Still RX_VK_FSR_FG=1 alone: it has no picture without
-    // the HUD, and the row's AMD FSR frame generation is AMD's own library, which has)
-    return opts.framegen == 2 && asked() && !dlssg::active() && capable() ? 1u : 0u;   // (Triforce: not beside NVIDIA DLSS frame generation)
+    // (the row first: a device is not asked anything, and nothing is logged, while frame generation is not at one of the
+    // renderer's own (Auto, 2x to 8x). (Triforce, FG-6) It was not read: with RX_VK_FSR_FG=1 and the row Off, FSR 3.1's inputs
+    // were made every frame and its upscale moved after the bloom for frames nothing was made for. Not beside NVIDIA DLSS frame
+    // generation, nor with HDR Native's picture (PQ codes, which these passes would take for sRGB: the renderer's own makes them,
+    // in their 10 bits, vk_framegen.cpp frames_format))
+    // ((linux fork) nor while AMD's library makes them, framegen_engine.h AmdLibrary: ffxfg::target)
+    return framegen_rows::by_applies(opts.framegen) && asked() && !dlssg::active() && !ffxfg::target() &&
+                   !present_native_pq.load(std::memory_order_relaxed) && capable()
+               ? 1u : 0u;
+}
+
+/// The made frames' images, made[0..n): those not there yet are made (at the sizes prepare made the rest for) and left for
+/// generate to take to GENERAL (g.general). Only as many as a set has asked for: at 2x one, at 8x seven, each a frame at the
+/// display's size
+bool ensure_made(uint32_t n) {
+    n = std::min(n, kMaxMade);
+    if (n <= g.ready) return true;
+    for (uint32_t i = g.ready; i < n; i++) {
+        if (!make_image(g.made[i], g.present_format, g.width, g.height)) {
+            // (not the end of it: the frames there are kept, and the set asks for as many as there are)
+            logf("vk: fsr3fi: made frame %u of %u could not be made: %u made a frame", i + 1, n, i);
+            g.ready = i;
+            return i > 0;
+        }
+        g.ready = i + 1;
+    }
+    logf("vk: fsr3fi: %u made frame(s) at %ux%u", g.ready, g.width, g.height);
+    return true;
 }
 
 bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t render_height,
-             VkFormat present_format) {
+             VkFormat present_format, uint32_t made_frames) {
     if (!capable() || g.failed) return false;
     if (!width || !height || !render_width || !render_height) return false;
     if (present_format == VK_FORMAT_UNDEFINED) return false;
@@ -704,7 +748,8 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     if (!g.tried) {
         g.tried = true;
         // (TRANSFER_DST: the counters are zeroed with vkCmdFillBuffer before the first frame)
-        g.ok = make_sampler() && make_uniforms() &&
+        make_uniform_layout();
+        g.ok = make_sampler() &&
                create_buffer(kCountersBytes,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              false, g.counters, g.counters_memory, nullptr);
@@ -712,11 +757,10 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
         if (g.ok) logf("vk: fsr3fi: %d pass pipelines ready", (int)P_COUNT);
     }
     if (!g.ok) return false;
-    const uint32_t n = kMaxMade;
-    if (g.ready == n && g.width == width && g.height == height &&
+    if (g.sized && g.width == width && g.height == height &&
         g.render_width == render_width && g.render_height == render_height &&
         g.present_format == present_format)
-        return true;
+        return ensure_made(made_frames);
 
     const uint32_t rw = render_width, rh = render_height, uw = width, uh = height;
     // The flow pyramid's levels are halved rounding up, which is not what a mip chain does: the SDK
@@ -769,50 +813,57 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
                               pyramid_h, pyramid_levels);
     made = made && make_image(g.fi_previous_source, present_format, uw, uh);
     made = made && make_image(g.fi_distortion_field, VK_FORMAT_R8G8_UNORM, 1, 1);
-    for (uint32_t i = 0; i < n && made; i++)
-        made = made && make_image(g.made[i], present_format, uw, uh);
-    for (uint32_t i = n; i < kMaxMade; i++) drop_image(g.made[i]);
+    // (the made frames of the size before: made again at this one, as many as asked, by ensure_made below)
+    for (Image& t : g.made) drop_image(t);
+    g.ready = g.general = 0;
     if (!made) {
         g.failed = true;
         for (Image* t : all_images()) drop_image(*t);
-        for (Image& t : g.made) drop_image(t);
-        g.ready = 0;
+        g.sized = false;
         g.width = g.height = g.render_width = g.render_height = 0;
         return false;
     }
     g.width = uw, g.height = uh, g.render_width = rw, g.render_height = rh;
     g.present_format = present_format;
-    g.ready = n;
+    g.sized = true;
     g.in_general = false;
     g.first_frame = true;
     g.parity = 0;
     g.of_frame_index = 0;
-    logf("vk: fsr3fi: %ux%u from %ux%u inputs, flow %ux%u, pyramid %ux%u with %u levels, %u made "
-         "frame(s) (format %d)",
-         uw, uh, rw, rh, g.flow_width[0], g.flow_height[0], pyramid_w, pyramid_h, pyramid_levels, n,
+    logf("vk: fsr3fi: %ux%u from %ux%u inputs, flow %ux%u, pyramid %ux%u with %u levels (format %d)",
+         uw, uh, rw, rh, g.flow_width[0], g.flow_height[0], pyramid_w, pyramid_h, pyramid_levels,
          (int)present_format);
-    return true;
+    return ensure_made(made_frames);
 }
 
-bool generate(VkCommandBuffer cmd, const Inputs& in) {
+uint32_t generate(VkCommandBuffer cmd, const Inputs& in, const float* times, uint32_t count) {
     free_dead();
-    if (!frames_wanted()) return false;
-    if (!in.color || !in.color_image || !in.depth || !in.motion) return false;
-    if (in.color_format == VK_FORMAT_UNDEFINED) return false;
-    if (!in.width || !in.height || !in.render_width || !in.render_height) return false;
-    if (!(in.camera.device_to_view_depth[1] > 0.0f)) return false;   // (no camera: vk_fsr3_inputs.cpp)
-    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format))
-        return false;
+    if (!frames_wanted()) return 0;
+    if (!in.color || !in.color_image || !in.depth || !in.motion) return 0;
+    if (in.color_format == VK_FORMAT_UNDEFINED) return 0;
+    if (!in.width || !in.height || !in.render_width || !in.render_height) return 0;
+    if (!(in.camera.device_to_view_depth[1] > 0.0f)) return 0;   // (no camera: vk_fsr3_inputs.cpp)
+    if (count && !times) return 0;
+    // (at least one made frame's image even for a set with none: the history below is kept for the next set either way)
+    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format, std::max(1u, count)))
+        return 0;
+    count = std::min(count, g.ready);   // (as many as could be made: ensure_made)
 
-    Image& out = g.made[0];
-    if (!out.image) return false;
+    const UniformUpload uniforms = uniform_upload(g.frame_stride);
+    if (!uniforms.binding) return 0;
 
     // Everything this backend owns starts UNDEFINED and lives in GENERAL from here on, as the rest
-    // of this renderer's compute resources do.
-    if (!g.in_general) {
+    // of this renderer's compute resources do. A made frame's image made since (a set asked for more) is taken there alone.
+    if (!g.in_general || g.general < g.ready) {
+        const bool all_of_them = !g.in_general;
         g.in_general = true;
         std::vector<VkImageMemoryBarrier2> to_general;
-        const std::vector<Image*> all = all_images();
+        std::vector<Image*> all = all_images();
+        if (!all_of_them) {
+            all.clear();
+            for (uint32_t i = g.general; i < g.ready; i++) all.push_back(&g.made[i]);
+        }
+        g.general = g.ready;
         to_general.reserve(all.size());
         for (const Image* t : all) {
             if (!t->image) continue;
@@ -835,13 +886,16 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         for (const Image* t : all)
             if (t->image)
                 vkCmdClearColorImage(cmd, t->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ALL_LEVELS);
-        vkCmdFillBuffer(cmd, g.counters, 0, kCountersBytes, 0);
+        if (all_of_them) vkCmdFillBuffer(cmd, g.counters, 0, kCountersBytes, 0);
         memory_barrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
 
-    const bool reset = in.reset || g.first_frame || in.sequence != g.sequence + 1;
+    // (a frame HUD-less after one with the HUD, or the other way: the previous source is not the same kind of colour)
+    const bool hudless = in.present != VK_NULL_HANDLE;
+    const bool reset = in.reset || g.first_frame || in.sequence != g.sequence + 1 || g.hudless != hudless;
+    g.hudless = hudless;
     g.first_frame = false;
     g.sequence = in.sequence;   // (this frame becomes the next one's previous source below, whatever else happens)
     const int32_t rw = (int32_t)g.render_width, rh = (int32_t)g.render_height;
@@ -860,14 +914,18 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     k.reset = reset ? 1 : 0;
     memcpy(k.device_to_view_depth, in.camera.device_to_view_depth, sizeof k.device_to_view_depth);
     k.delta_time = in.frame_time_ms;
-    k.hudless_attached_factor = 0;   // (one colour, with whatever the game drew on it)
+    // (HUD-less: color is the picture before the HUD and in.present the frame on top of it; else one colour, with whatever
+    // the game drew on it)
+    k.hudless_attached_factor = hudless ? 1 : 0;
     k.distortion_field_size[0] = 1, k.distortion_field_size[1] = 1;
     // GetOpticalFlowSize() in the GLSL reads this back as (1 / scale) / block size, so the scale is
     // the reciprocal of the display size and nothing else; it is also what turns a flow vector in
     // luma pixels into the UV motion the vector field packs.
     k.optical_flow_scale[0] = 1.0f / (float)uw, k.optical_flow_scale[1] = 1.0f / (float)uh;
     k.optical_flow_block_size = (int32_t)kOfBlockSize;
-    k.dispatch_flags = 0;            // (no debug view, no debug bar)
+    // (no debug view, no debug bar; the HUD kept where it is: marked in the colour's alpha, or else guessed)
+    // (HUD-less: no HUD in either source to keep, and AMD's inpainting lays this frame's over the made one)
+    k.dispatch_flags = hudless ? 0u : keep_static_flag() | (keep_static_flag() && in.hud_mask ? kHudMask : 0u);
     k.max_render_size[0] = rw, k.max_render_size[1] = rh;
     k.optical_flow_half_res_mode = 0;
     k.num_instances = 1;
@@ -884,6 +942,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     k.jitter[0] = in.jitter[0], k.jitter[1] = in.jitter[1];
     k.motion_vector_scale[0] = in.motion_scale[0] / (float)rw;
     k.motion_vector_scale[1] = in.motion_scale[1] / (float)rh;
+    k.interpolation_t = 0.5f;   // (each made frame's own below; a set with none: AMD's midpoint, for the setup on a reset)
 
     // The two inpainting pyramids downsample different rectangles -- the game vector field's is at
     // the render size and the frame's is at the display size -- so each gets its own block.
@@ -924,15 +983,19 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     of_spd.num_work_groups_pyramid = of_spd.num_work_groups;
 
     // This frame's slots, written through the mapped buffer.
-    const VkDeviceSize base = (VkDeviceSize)(g.uniform_frame % kUniformFrames) * g.frame_stride;
-    g.uniform_frame++;
-    uint8_t* const mapped = (uint8_t*)g.uniforms_mapped + base;
-    const VkDeviceSize at_fi = 0;
-    const VkDeviceSize at_game_pyramid = at_fi + g.slot_fi;
+    const VkDeviceSize base = uniforms.binding.offset;
+    uint8_t* const mapped = uniforms.mapped;
+    const VkDeviceSize at_fi = 0;   // (made frame i's cbFI at at_fi + i * slot_fi: make_uniform_layout)
+    const VkDeviceSize at_game_pyramid = at_fi + kMaxMade * g.slot_fi;
     const VkDeviceSize at_frame_pyramid = at_game_pyramid + g.slot_pyramid;
     const VkDeviceSize at_of = at_frame_pyramid + g.slot_pyramid;
     const VkDeviceSize at_of_spd = at_of + (kOfLevels + 1) * g.slot_of;
-    memcpy(mapped + at_fi, &k, sizeof k);
+    for (uint32_t i = 0; i < std::max(1u, count); i++) {
+        Constants made = k;
+        // (its place between the two frames; the ends are the game's own frames, not made ones)
+        if (i < count) made.interpolation_t = std::clamp(times[i], 0.01f, 0.99f);
+        memcpy(mapped + at_fi + (VkDeviceSize)i * g.slot_fi, &made, sizeof made);
+    }
     memcpy(mapped + at_game_pyramid, &game_pyramid, sizeof game_pyramid);
     memcpy(mapped + at_frame_pyramid, &frame_pyramid, sizeof frame_pyramid);
     memcpy(mapped + at_of, &of, sizeof of);   // (slot 0: the passes before the flow's own pyramid)
@@ -942,16 +1005,20 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         memcpy(mapped + at_of + (VkDeviceSize)(l + 1) * g.slot_of, &level, sizeof level);
     }
     memcpy(mapped + at_of_spd, &of_spd, sizeof of_spd);
-    flush_mapped(g.uniforms_memory, g.frame_stride * kUniformFrames);
+    flush_mapped_range(uniforms.memory, uniforms.binding.offset, uniforms.binding.size);
 
-    const Resource cb_fi{VK_NULL_HANDLE, g.uniforms, base + at_fi, g.slot_fi};
-    const Resource cb_game_pyramid{VK_NULL_HANDLE, g.uniforms, base + at_game_pyramid,
+    const Resource cb_fi{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_fi, g.slot_fi};
+    // (made frame i's block; the passes once a game frame take the first's, cb_fi: the blocks differ only in t)
+    const auto cb_fi_of = [&](uint32_t made) {
+        return Resource{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_fi + (VkDeviceSize)made * g.slot_fi, g.slot_fi};
+    };
+    const Resource cb_game_pyramid{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_game_pyramid,
                                    g.slot_pyramid};
-    const Resource cb_frame_pyramid{VK_NULL_HANDLE, g.uniforms, base + at_frame_pyramid,
+    const Resource cb_frame_pyramid{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_frame_pyramid,
                                     g.slot_pyramid};
-    const Resource cb_of_spd{VK_NULL_HANDLE, g.uniforms, base + at_of_spd, g.slot_of_spd};
+    const Resource cb_of_spd{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_of_spd, g.slot_of_spd};
     const auto cb_of = [&](uint32_t slot) {
-        return Resource{VK_NULL_HANDLE, g.uniforms, base + at_of + (VkDeviceSize)slot * g.slot_of,
+        return Resource{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_of + (VkDeviceSize)slot * g.slot_of,
                         g.slot_of};
     };
     const Resource counters{VK_NULL_HANDLE, g.counters, 0, kCountersBytes};
@@ -969,8 +1036,8 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     }
     // The nearest-depth scratch is cleared every frame, to zero because the depth is reversed and
     // the SDK clears it to the far value, which under a reversed depth is zero.
+    // (the made frame's estimated depth too, once a made frame: below)
     clear_images(cmd, {&g.fi_reconstructed_depth_previous});
-    if (!reset) clear_images(cmd, {&g.fi_reconstructed_depth_interpolated});
     if (reset) {
         // A cut, a load or a resize: every history the flow and the scene-change detector carry
         // belongs to a scene that is gone, and the SDK clears exactly this set.
@@ -1072,32 +1139,51 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
                              tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), cb_fi};
         record_pass(cmd, P_FI_RECONSTRUCT_AND_DILATE, res, 6, render_x, render_y);
     }
-    {   // Zeroes both vector fields and the disocclusion mask, and moves the frame counter the
-        // interpolation reads along -- which is why it runs even on a reset.
-        const Resource res[]{tex(g.of_scd_output),   tex(g.fi_game_mv_x), tex(g.fi_game_mv_y),
-                             tex(g.fi_of_mv_x),      tex(g.fi_of_mv_y),   tex(g.fi_disocclusion_mask),
-                             counters,               cb_fi};
-        record_pass(cmd, P_FI_SETUP, res, 8, render_x, render_y);
-    }
-    if (!reset) {
+    // (Triforce) The SDK makes one frame, the midpoint, from here on. This makes `count` of them, each at its own t
+    // (scripts/fsr3_shaders.py FI_PATCHES: the patched passes read it from cbFI): everything above, the flow and the
+    // dilated inputs, is once a game frame and shared by them; the vector fields, the made frame's depth, the disocclusion
+    // mask and the frame itself depend on t, so each made frame runs them again, from the setup that zeroes them.
+    // A reset makes none (nothing to interpolate from), but its setup still runs once: it is what sets the frame counter
+    // the interpolation reads back to zero.
+    const uint32_t sets = reset ? 1u : count;
+    for (uint32_t i = 0; i < sets; i++) {
+        const Resource cb = cb_fi_of(i);
+        const Resource out = tex(g.made[i]);
+        if (!reset) {   // (the made frame's estimated depth, nearest wins: zero, the far value under a reversed depth)
+            memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            clear_images(cmd, {&g.fi_reconstructed_depth_interpolated});
+            memory_barrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        }
+        {   // Zeroes both vector fields and the disocclusion mask, and moves the frame counter the
+            // interpolation reads along -- which is why it runs even on a reset.
+            const Resource res[]{tex(g.of_scd_output),   tex(g.fi_game_mv_x), tex(g.fi_game_mv_y),
+                                 tex(g.fi_of_mv_x),      tex(g.fi_of_mv_y),   tex(g.fi_disocclusion_mask),
+                                 counters,               cb};
+            record_pass(cmd, P_FI_SETUP, res, 8, render_x, render_y);
+        }
+        if (reset) break;
         {
             const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), color,
                                  tex(g.fi_distortion_field),
-                                 tex(g.fi_reconstructed_depth_interpolated), cb_fi};
+                                 tex(g.fi_reconstructed_depth_interpolated), cb};
             record_pass(cmd, P_FI_RECONSTRUCT_PREVIOUS_DEPTH, res, 6, render_x, render_y);
         }
         {
             const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth),
                                  tex(g.fi_previous_source),        color,
                                  tex(g.fi_distortion_field),       tex(g.fi_game_mv_x),
-                                 tex(g.fi_game_mv_y),              cb_fi};
+                                 tex(g.fi_game_mv_y),              cb};
             record_pass(cmd, P_FI_GAME_MOTION_VECTOR_FIELD, res, 8, render_x, render_y);
         }
         {
             const Resource res[]{tex(g.fi_game_mv_x), tex(g.fi_game_mv_y), counters,
                                  pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
                                  pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
-                                 pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_game_pyramid};
+                                 pyramid(10), pyramid(11), pyramid(12), cb, cb_game_pyramid};
             record_pass(cmd, P_FI_GAME_VECTOR_FIELD_PYRAMID, res, 18, game_groups[0],
                         game_groups[1]);
         }
@@ -1105,7 +1191,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
             const Resource res[]{tex(g.of_vector),           tex(g.of_confidence),
                                  tex(g.fi_dilated_depth),    tex(g.fi_previous_source),
                                  color,                      tex(g.fi_of_mv_x),
-                                 tex(g.fi_of_mv_y),          cb_fi};
+                                 tex(g.fi_of_mv_y),          cb};
             record_pass(cmd, P_FI_OPTICAL_FLOW_VECTOR_FIELD, res, 8, flow_x, flow_y);
         }
         {
@@ -1117,32 +1203,34 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
                                  tex(g.fi_inpainting_pyramid),
                                  tex(g.fi_distortion_field),
                                  tex(g.fi_disocclusion_mask),
-                                 cb_fi};
+                                 cb};
             record_pass(cmd, P_FI_DISOCCLUSION_MASK, res, 9, render_x, render_y);
         }
-    }
-    {   // The frame itself. Where it could not decide a colour it leaves the alpha low, and the two
-        // passes after it fill those pixels in from the pyramid they build over this very output.
-        const Resource res[]{tex(g.fi_game_mv_x),         tex(g.fi_game_mv_y),
-                             tex(g.fi_of_mv_x),           tex(g.fi_of_mv_y),
-                             tex(g.fi_previous_source),   color,
-                             tex(g.fi_disocclusion_mask), tex(g.fi_inpainting_pyramid),
-                             counters,                    tex(out),
-                             cb_fi};
-        record_pass(cmd, P_FI_INTERPOLATE, res, 11, display_x, display_y);
-    }
-    {
-        const Resource res[]{tex(out), counters,
-                             pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
-                             pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
-                             pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_frame_pyramid};
-        record_pass(cmd, P_FI_INPAINTING_PYRAMID, res, 17, frame_groups[0], frame_groups[1]);
-    }
-    {   // The present backbuffer and the interpolation source are the same image here: this game has
-        // no separate HUD-less colour, so there is nothing to take the HUD from.
-        const Resource res[]{tex(g.of_scd_output), tex(g.fi_inpainting_pyramid), color, color,
-                             tex(out), cb_fi};
-        record_pass(cmd, P_FI_INPAINTING, res, 6, display_x, display_y);
+        {   // The frame itself. Where it could not decide a colour it leaves the alpha low, and the two
+            // passes after it fill those pixels in from the pyramid they build over this very output.
+            const Resource res[]{tex(g.fi_game_mv_x),         tex(g.fi_game_mv_y),
+                                 tex(g.fi_of_mv_x),           tex(g.fi_of_mv_y),
+                                 tex(g.fi_previous_source),   color,
+                                 tex(g.fi_disocclusion_mask), tex(g.fi_inpainting_pyramid),
+                                 counters,                    out,
+                                 cb};
+            record_pass(cmd, P_FI_INTERPOLATE, res, 11, display_x, display_y);
+        }
+        {
+            const Resource res[]{out, counters,
+                                 pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
+                                 pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
+                                 pyramid(10), pyramid(11), pyramid(12), cb, cb_frame_pyramid};
+            record_pass(cmd, P_FI_INPAINTING_PYRAMID, res, 17, frame_groups[0], frame_groups[1]);
+        }
+        {   // The present backbuffer (binding 2) and the interpolation source (3). HUD-less (Inputs::present): the frame
+            // with its HUD, laid over the made frame where it differs from the source. Else the same image: there is
+            // nothing to take the HUD from (the patched interpolation keeps it where it is instead: kKeepStatic).
+            const Resource present = hudless ? Resource{in.present} : color;
+            const Resource res[]{tex(g.of_scd_output), tex(g.fi_inpainting_pyramid), present, color,
+                                 out, cb};
+            record_pass(cmd, P_FI_INPAINTING, res, 6, display_x, display_y);
+        }
     }
 
     // This frame becomes the next one's "previous", and the luma pyramids swap, so the next flow
@@ -1165,11 +1253,23 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // the interpolation wrote is the current frame over a previous frame that is not there yet.
     // Everything above still ran, which is what gives the next frame its luma pair and its previous
     // source; this one is refused, and the caller's own colour interpolation takes it.
-    return !reset;
+    return reset ? 0u : count;
 }
 
-VkImage made_image() { return g.ready ? g.made[0].image : VK_NULL_HANDLE; }
+VkImage made_image(uint32_t i) { return i < g.ready ? g.made[i].image : VK_NULL_HANDLE; }
 
 void reset() { g.first_frame = true; }
+
+void release() {
+    if (g.sized || g.ready) {   // ((Triforce) the sized images alone too: a set whose made frames could not be made)
+        size_t n = 0;
+        for (Image* t : all_images()) n += t->image != VK_NULL_HANDLE, drop_image(*t);
+        for (Image& t : g.made) n += t.image != VK_NULL_HANDLE, drop_image(t);
+        g.ready = g.general = 0, g.sized = false, g.in_general = false;
+        g.width = g.height = g.render_width = g.render_height = 0;
+        logf("vk: fsr3fi: frame generation off: its %zu images let go", n);
+    }
+    if (!dead.empty()) free_dead();
+}
 
 } // namespace mkwvk::fsr3fi

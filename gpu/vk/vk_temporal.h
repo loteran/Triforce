@@ -18,8 +18,13 @@ struct Texture;
 /// (opts.dlss), or RX_VK_DLSS=1 / 2 or RX_VK_FSR4=1 / 2 over it; GAME when the chosen engine cannot run here, and while
 /// AMD FSR 3.1 (vk_fsr3.cpp, its own inputs) upscales: RX_VK_FSR=1, or the row's FSR 3.1 with neither switch above set.
 /// (Triforce, FSR4-1) GAME too while the chosen engine is off after failing again and again: a creation or an evaluation
-/// that fails is tried again 2 s later, and the fourth failure in a row turns it off until the Upscaler row is set again
+/// that fails is tried again 2 s later, and the fourth failure in a row turns it off until the Upscaler row is set again.
+/// ((Triforce, 11-26) The row's choice as applied, vk_menu.h applied_dlss: a choice not applied yet runs nothing)
 int temporal_mode();
+/// ((Triforce, 11-26) What a choice of the Upscaler row (an opts.dlss value) comes to here, as temporal_mode for the applied
+/// one: the switches over it and the engines that run. now: and what stands in for a while (N64 Classic's 3D pass, an
+/// engine off after failures); without it the choice's own, which the 3D's size follows (vk_menu.cpp resolution_full)
+int temporal_mode_of(int choice, bool now);
 /// (Triforce, FSR4-1) The engine chosen (DLSS, DLAA, FSR4, FSR4_AA) when it is off after failures and the game's upscale
 /// stands in for it (the Upscaler row's help says so); GAME when nothing stands in
 int temporal_stood_in();
@@ -27,11 +32,29 @@ int temporal_stood_in();
 /// (vk_fsr3.cpp fsr3_wanted). Where it cannot run, a saved FSR 3.1 stays
 bool temporal_env_chosen();
 bool temporal_wanted();       // (temporal_mode() != GAME)
+/// ((Triforce, 11-23) Evil HD's ambient occlusion, vk_aa.cpp ao_after) The scene's depth as the camera noted it this frame or
+/// the one before, at width x height, and how to read it: view distance = b / (d - a) (d as 1 - d when flip), view x and y =
+/// ndc * distance * inv_p00 and inv_p11. false: none of that size, gone since, or not a plain perspective
+struct TemporalAoCamera {
+    VkImageView depth = VK_NULL_HANDLE;
+    float a = 0.0f, b = 0.0f, inv_p00 = 0.0f, inv_p11 = 0.0f;
+    bool flip = false;
+    float near_z = 0.0f, far_z = 0.0f;   // (for the log)
+    // ((Triforce, 11-24) the light shafts: the scene's view (3 x 4) and projection (4 x 4), row major as the game's block has
+    // them, and the direction towards the sun in the world (temporal_note_cascade; sun_ok false: none seen in the last 30 s)
+    float view[12]{}, proj[16]{}, sun[3]{};
+    bool sun_ok = false;
+};
+bool temporal_ao_camera(uint32_t width, uint32_t height, TemporalAoCamera* out);
+/// ((Triforce, 11-24) Evil HD's light shafts) A draw into the sun's shadow cascades (square, depth only, wider than 768): its
+/// vertex camera block (the vertex stage's slot 0), whose first three rows are the light's view: the third, the light's
+/// backwards axis, points at the sun (TemporalAoCamera sun)
+void temporal_note_cascade(uint64_t camera, uint64_t camera_size, uint32_t width, uint32_t layer);
 /// DLAA or FSR's native anti-aliasing (FSR 4's on this chain, FSR 3.1's with its own passes: vk_fsr3.h fsr3_native): the 3D
 /// drawn at full scale, whatever the Render resolution row says
 bool temporal_full_scale();
-/// ((Triforce, FSR3-06, FSR4-5) The engine (or AMD FSR 3.1) draws before the game's bloom and tone mapping this run (the
-/// Upscale before bloom row at the start, RX_VK_DLSS_PRE over it): it takes the scene, which the game's SMAA has not been over
+/// ((Triforce, FSR3-06, FSR4-5) The engine (or AMD FSR 3.1) draws before the game's bloom and tone mapping now (the
+/// Upscale before bloom row as applied, RX_VK_DLSS_PRE over it): it takes the scene, which the game's SMAA has not been over
 bool temporal_before_bloom();
 
 /// ((Triforce, S1) The Sharpness row as the upscalers' own sharpening, 0 to 1 (sharpen_rules.h amount); 0 at 0, and with
@@ -84,6 +107,7 @@ struct CaptureDraw {
     int itype = 0, count = 0, base_vertex = 0;
     uint64_t program = 0;
     uint64_t camera = 0, camera_size = 0;   // (the vertex stage's uniform buffer 3: the camera it is drawn with, its jitter)
+    uint64_t object = 0, object_size = 0;   // ((Triforce) its object buffer, buffer 4: a skinned draw's origin at 0x40, a plain draw's world matrix at 0)
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool restart = false;             // (primitive restart, as the draw has it)
     uint64_t stream_pos = 0;          // (Triforce: its place in the stream, as SkinnedDraw's)
@@ -103,6 +127,10 @@ bool temporal_capture_wanted();
 /// FSR 3.1 upscales (vk_fsr3.cpp fsr3_wanted), whose inputs the chain's redraws draw into (temporal_fsr3_motion). The draws
 /// store their positions, and the skinned ones are noted, only then
 bool temporal_motion_wanted();
+/// ((Triforce) 11-24) No engine and no FSR 3.1 upscaling, with AMD FSR 3.1's frame interpolation asked for (the Frame generation
+/// by row): its inputs, made at the gameplay upscale's dispatch, get what moves by itself drawn into their motion too
+/// (vk_fsr3.cpp fsr3_upscale, temporal_fsr3_motion)
+bool temporal_fg_motion();
 
 namespace fsr3_inputs {
 struct Frame;
@@ -117,6 +145,8 @@ int temporal_fsr3_motion(VkCommandBuffer cmd, const fsr3_inputs::Frame* f);
 /// (local, RenoDX port) Whether f is the scene's colour format: the game's B10G11R11, or the RGBA16F the host chose for the
 /// run once an upscale's input was RGBA16F
 bool temporal_scene_format(VkFormat f);
+/// ((Triforce) reshade/fx_runtime.cpp) The scene's depth for a ReShade preset that reads it, a depth-only view, or null
+VkImageView temporal_reshade_depth(uint32_t width, uint32_t height);
 
 /// A gameplay upscale's dispatch (program `key`; vk_draw.cpp's temporal_stand_in finds them: the 4/3 network fd029a317a9a4b94
 /// at the game's usual 3/4, the same-size pass 9dc98871eb7fc101 at full size, and one network of its own for each other
@@ -185,6 +215,8 @@ int temporal_status(char* b, size_t n);
 /// 0 when there is to be none (no engine drawing, or RX_VK_DLSS_JITTER=0). Axis 2: the jitter sequence's length for the
 /// engine's scale (dlss_jitter_phases, HOS_OPT_DLSS_JITTER_PHASES)
 uint32_t temporal_jitter_size(int axis);
+/// ((Triforce) the same, one whole sample (temporal_jitter.h): all zero while there is to be none
+MkwVkJitter temporal_jitter_sample();
 
 // ---- what an engine is given and does ----
 

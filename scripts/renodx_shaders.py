@@ -65,10 +65,20 @@ SHADERS = [
 # 41 of the encoder's 1,327 words): of the 24,350 modules a Setup build of v0.3.6 made, exactly one has each of the four's
 # signature. C749AC23 and D2EDEE38 are also the patch's; its other two (0D00542E, 9E0C0C3A: v0.3.3's translator) are made by
 # neither build any more. A change to the emitter changes all eight: match again the same way
+# (Triforce, 11-26) And on a GPU whose driver reports no fp32 denormal modes (NVIDIA's: adfbf8745, in v0.8.0, claims them
+# only when the device has them): the same modules less the DenormFlushToZero 32 execution mode and its capability. Since
+# v0.8.0 every NVIDIA player's RenoDX replaced the fog alone (which has neither), the game's own native HDR encoder and tone
+# mapping drew the picture: washed out, and the UI brightness and peak rows did nothing (three reports of 11-26; an AMD log
+# of v0.8.3 replaced all three).
+# (11-27) v0.8.4's three checksums for NVIDIA were computed (the old modules with that mode and capability taken out) and
+# matched nothing: a player still had it on 0.8.4. These are measured: a lab run on NVIDIA with RX_VK_LAB_HDR_NATIVE=1 (the
+# game told its display is HDR10), RX_VK_DUMP_ALL_SPV and RX_VK_RENODX_TRACE=1: 0B2E4ECA is the frame's last draw and 1,321
+# words (the encoder's 1,327 less the 6 of that capability and execution mode); AD5A982C the draw after the bloom's
+# pyramid, 2,232 words (2,238 - 6); 3AA324C8 2,592 words (2,598 - 6), not drawn there (local exposure off)
 ALSO = {
-    0x4AE77AB6: (0xC749AC23,),
-    0x66644A1B: (0xD2EDEE38,),
-    0xD08E7AD8: (0xCC713D29,),
+    0x4AE77AB6: (0xC749AC23, 0x0B2E4ECA),
+    0x66644A1B: (0xD2EDEE38, 0xAD5A982C),
+    0xD08E7AD8: (0xCC713D29, 0x3AA324C8),
     0xCCB24C45: (0x93C92C19,),
 }
 FLAGS = ["-stage", "fragment", "-O3", "-g0", "-entry", "main", "-Wno-30056", "-Wno-15205", "-Wno-30081", "-Wno-41035",

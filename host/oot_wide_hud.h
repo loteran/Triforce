@@ -11,14 +11,14 @@
    (oot_hud_row can also move a whole layout out to one side, which the lab's HOS_WIDE_SHIFT uses to find out what a
    screen draws. No layout of the game's is placed that way: see below.)
 
-   The Insert menu's "Ultrawide HUD" row on Screen edges puts the hearts and the item slot in the picture's top corners
-   and the small map at its right edge. Those are moved inside their layouts, by oot_hud_out, because a projection
+   The Insert menu's "Ultrawide HUD" row on Screen edges places the side HUD, notices, and edge-anchored action states at their
+   authored offsets from the picture's edges. Those are moved inside their layouts, by oot_hud_out, because a projection
    cannot do it: PlayerStatus_00 holds the hearts (on a pane at the grid's top left corner) and the item slot (on one at
    its top right) together, and MapMenu_00 is the small map and the pause menu's whole-screen map in one layout, whose
    projection is not set again as the menu opens (tried: the menu's map sat off to the right). nx2/prompt_assets.py
    HUD_SIDE_PANES lists the panes, host/prompts.c build_layouts writes them as the game loads its layouts, so the row is
    read once, at the start. Layouts that follow something in the 3D world (the targeting pointer, an enemy's bar, a
-   speech balloon) and the action buttons stay in the middle. */
+   speech balloon) stay in the middle. Only the right-hand action-button state moves. */
 #ifndef OOT_WIDE_HUD_H
 #define OOT_WIDE_HUD_H
 #include <stdint.h>
@@ -28,12 +28,18 @@ enum { OOT_HUD_MIDDLE = 0, OOT_HUD_LEFT = -1, OOT_HUD_RIGHT = 1 };
 /* The screens that keep the whole picture, by their class (the first word of the screen object), a bit each: bit k of
    the keep mask keeps screen k whole (the Insert menu's Ultrawide menus row clears the menus' bit 1; the two fades
    are never squeezed: one colour in the middle alone leaves the picture showing at the sides). */
-#define OOT_HUD_KEEP_N 4
+#define OOT_HUD_KEEP_N 5
 static const uint64_t oot_hud_keep_classes[OOT_HUD_KEEP_N] = {
     0x84c0d098ULL,   /* the item wheel's background */
     0x84c04fb0ULL,   /* the pause and system menus' background */
     0x84c061c8ULL,   /* the event fade */
     0x84c07b30ULL,   /* the loading fade */
+    /* ((Triforce) the system overlay (UISystemOverlayScreen): the system menus' header and button guides, which this game's
+       options line up with squeezed into the middle 16:9 (gpu/vk/game_grid.h), and, from the item wheel's first opening on,
+       the wheel's background as well. Its bit 4 is set only while the wheel's background is drawn (vk_framegen.cpp
+       wide_sides): that background then covers the whole picture, as screen 0's does; at every other time the overlay is
+       squeezed, as before */
+    0x84c0f4a0ULL,
 };
 
 static inline uint32_t oot_hud_keep_bit(uint64_t screen_class) {

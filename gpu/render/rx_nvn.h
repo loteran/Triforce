@@ -239,6 +239,7 @@ uint64_t rx_nvn_fence_q(uint64_t queue);   /* (hookshot) a fence of one queue */
 uint64_t rx_nvn_pushed(void);
 uint64_t rx_nvn_replayed(void);
 int rx_nvn_wait(uint64_t fence, uint64_t timeout_ns);
+int rx_nvn_ahead_ok(void);   /* ((Triforce, 12-03) host/rx_backend.c: one frame ahead of the GPU allowed now */
 /* (the threaded web build) waits while a render target writeback not in guest memory yet will write [p, p + n): the
    game's memcpy reads the targets it copies with the CPU through this, so fences need not wait for them */
 void rx_wait_writebacks_reading(const void *p, uint64_t n);
@@ -253,6 +254,8 @@ void rx_nvn_set_texture_pool_size(int n);
 void rx_nvn_texture_released(const nvn_tex *t);
 void rx_nvn_texture_created(const nvn_tex *t);
 void rx_nvn_program_released(const nvn_prog *p);
+/* (Triforce) a program was given its shaders (the Vulkan back end loads what it kept for it; WebGPU: nothing) */
+void rx_nvn_program_created(const nvn_prog *p);
 /* CPU reads / writes of a texture (ReadTexels / WriteTexels) */
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,
                         size_t row, size_t img);

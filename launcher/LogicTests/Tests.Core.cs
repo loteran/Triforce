@@ -14,6 +14,7 @@ static partial class Tests
         yield return Sync("linux: the user folder follows the saves (triforce/user, then hookshot, then the game's)", LinuxUserFolder);
         yield return Sync("benchmark: an uneven run gets Steady frame rate Refresh steps, an even one keeps the player's", BenchSteady);
         yield return Sync("benchmark: a place left out is read and said", BenchSkipped);
+        yield return Sync("benchmark: the helper-thread test's halves are read, and the row is suggested from them", BenchHelpers);
         yield return Sync("settings: color scheme, the page's 'color' read", ColorParse);
         yield return Sync("settings: color scheme kept and read back (registry.txt, builder.ini, old files)", ColorKept);
         yield return Sync("settings: color scheme, the launcher's color (--snapshot, commands out of order)", ColorChoice);
@@ -30,8 +31,24 @@ static partial class Tests
         yield return Sync("tools: unpack the whole zip, refuse unsafe names", ToolsUnpack);
         yield return Sync("tools: base list and parts", ToolsParts);
         yield return ("tools: update from the fake server with progress", ToolsUpdate);
+        yield return ("texture pack: download, stop and go on, hashes, names, replace, remove", TexturePackInstall);
+        yield return ("texture pack: the real pack end to end (TEXPACK_E2E)", TexturePackRealPack);
+        yield return Sync("randomizer: OOTRR's settings: dependencies, held values, kinds, presets, what goes to OOTRR", RandoSchemaRules);
+        yield return Sync("randomizer: folder names, the release's kept files, OOTRR's errors", RandoNames);
+        yield return ("randomizer: OOTRR downloaded, its hash checked, zip and tar.gz unpacked, nothing else", RandoInstall);
+        yield return ("randomizer: seeds made into the mods folder, one on, use, off, remove, shared files, kept choices", RandoSeeds);
+        yield return ("randomizer: a failed or stopped seed leaves nothing; settings strings; the game running; no romfs", RandoFailures);
+        yield return ("randomizer: the real OOTRR end to end (OOTRR_E2E)", RandoRealOotrr);
+        yield return Sync("hardening: folder names, step times, verdict HTML, release notes, the launcher's own names", HardeningNames);
+        yield return ("hardening: https only, the most a download may be, JSON answers capped", HardeningDownloads);
+        yield return Sync("hardening: the benchmark's settings writes, the texture pack's Remove keeps the player's files", HardeningFiles);
+        yield return Sync("hardening: crafted texture archives, zstd frames and texture sizes refused at once", HardeningParsers);
         yield return Sync("build: @@ protocol from a recorded transcript", Protocol);
         yield return Sync("build: estimates from history and without", Estimates);
+        yield return Sync("build: time left, slow first part of the shaders then fast", EtaSlowStart);
+        yield return Sync("build: time left, one item stalls for 10 minutes", EtaStall);
+        yield return Sync("build: time left, a steady stage counts down", EtaSteady);
+        yield return Sync("build: time left, other stages and the compile eta", EtaOtherStages);
         yield return ("build: runner with a fake make_game (done, args, log, times)", RunnerDone);
         yield return ("build: runner stop kills the tree", RunnerStop);
         yield return ("build: runner failure and test-root refusal", RunnerFail);
@@ -97,6 +114,46 @@ static partial class Tests
         Equal("", Benchmark.SkippedNote(Array.Empty<string>()), "no note without one");
         File.WriteAllText(f, "{\"version\":1,\"stopped\":false,\"scenes\":[]}");
         Equal(0, Benchmark.ReadResults(f, TimeSpan.Zero).Skipped.Count, "an older game's results: none");
+    }
+
+    static void BenchHelpers()
+    {
+        var root = NewRoot("benchhelpers");
+        var f = Path.Combine(root, "results.json");
+        // (as host/hos_bench.c writes it with HOS_BENCH_HELPERS=1: the scene's own figures are the "off" half's)
+        File.WriteAllText(f, "{\"version\":1,\"stopped\":false,\"scenes\":[" +
+            "{\"name\":\"Hyrule Field\",\"avg\":80.2,\"low1\":55,\"frametimes_ms\":[12.5],\"helpers\":{\"first\":\"off\"," +
+            "\"off\":{\"avg\":80.2,\"low1\":55,\"frametimes_ms\":[12.5]},\"on\":{\"avg\":75.3,\"low1\":52,\"frametimes_ms\":[13.3,13.4]}}}," +
+            "{\"name\":\"Castle Town Market\",\"avg\":71.4,\"low1\":40,\"frametimes_ms\":[14],\"helpers\":{\"first\":\"on\"," +
+            "\"off\":{\"avg\":71.4,\"low1\":40,\"frametimes_ms\":[14]},\"on\":{\"avg\":64.4,\"low1\":36,\"frametimes_ms\":[15.5]}}}]," +
+            "\"skipped\":[],\"helper_test\":{\"threads\":3},\"settings\":{}}");
+        var run = Benchmark.ReadResults(f, TimeSpan.FromSeconds(1));
+        Equal(3, run.HelperThreads, "the threads tested");
+        var field = run.Scenes[0].Helpers;
+        Check(field != null && field.OffFps == 80.2 && field.OnFps == 75.3 && !field.OnFirst && field.OnTimes.Count == 2, "the Field's halves");
+        Check(run.Scenes[1].Helpers is { OnFirst: true }, "the order, turned in the second place");
+        Equal(-1, field!.Verdict, "6 % slower with them: slower");
+        // the suggestion: slower everywhere, Off; from Automatic (the file without the line is Automatic too)
+        var none = new Dictionary<string, int>();
+        var off = Benchmark.RecommendHelpers(none, run.Scenes)!;
+        Check(off.Key == Benchmark.KHelpers && off.From == Benchmark.HelpersAutomatic && off.To == Benchmark.HelpersOff, "slower everywhere: Off");
+        Check(Benchmark.HelperNote(run).Contains("faster nowhere"), "the verdict says so");
+        static PlaceResult P(string n, double offFps, double onFps) => new(n, offFps, offFps * 0.8) { Helpers = new HelperHalves(offFps, offFps * 0.8, onFps, onFps * 0.8, false) };
+        var faster = new[] { P("Hyrule Field", 70, 80), P("Kokiri Forest", 60, 66) };
+        Equal(Benchmark.HelpersAutomatic, Benchmark.RecommendHelpers(none, faster)!.To, "faster everywhere: Automatic stays");
+        Equal(Benchmark.HelpersAutomatic, Benchmark.RecommendHelpers(new Dictionary<string, int> { [Benchmark.KHelpers] = 0 }, faster)!.To, "from Off: Automatic");
+        Equal(2, Benchmark.RecommendHelpers(new Dictionary<string, int> { [Benchmark.KHelpers] = 2 }, faster)!.To, "a fixed count stays");
+        var mixed = new[] { P("Hyrule Field", 70, 80), P("Kokiri Forest", 66, 60) };
+        Equal(Benchmark.HelpersAutomatic, Benchmark.RecommendHelpers(new Dictionary<string, int> { [Benchmark.KHelpers] = 0 }, mixed)!.To, "mixed: Automatic decides");
+        Check(Benchmark.HelperNote(new BenchRun(mixed, null, false, null, TimeSpan.Zero) { HelperThreads = 3 }).Contains("Automatic decides"), "mixed: said");
+        var close = new[] { P("Hyrule Field", 70, 71), P("Kokiri Forest", 66, 65) };
+        Equal(Benchmark.HelpersOff, Benchmark.RecommendHelpers(none, close)!.To, "nowhere more than 3 % apart: Off, nothing gained");
+        Equal(null, Benchmark.RecommendHelpers(none, new[] { new PlaceResult("Hyrule Field", 60, 50) }), "not tested: no suggestion");
+        Check(Benchmark.HelperNote(new BenchRun(Array.Empty<PlaceResult>(), null, false, null, TimeSpan.Zero) { HelperThreads = 0 }).Contains("could not run"), "no helper threads: said");
+        Equal("", Benchmark.HelperNote(new BenchRun(faster, null, false, null, TimeSpan.Zero)), "not asked: nothing said");
+        // the other rows are judged by the way suggested
+        var asOff = Benchmark.AsRecommended(faster, Benchmark.HelpersOff);
+        Check(asOff[0].AverageFps == 70 && Benchmark.AsRecommended(faster, Benchmark.HelpersAutomatic)[0].AverageFps == 80, "the way's own figures");
     }
 
     static void BenchSteady()
@@ -382,6 +439,61 @@ static partial class Tests
         Check(!Directory.Exists(Path.Combine(root, "build")), "work folder gone");
         Equal(null, Ctx(root, self).Platform.Settings.GetUninstall("InstallLocation"), "uninstall entry gone");
         Equal(null, Ctx(root, self).Settings.GameFolder, "settings gone");
+        UninstallKeepsOthers();
+    }
+
+    // (11-21, ticket "Downloads folder got deleted while uninstalling the Triforce launcher": the whole folder went, rmdir /s,
+    // and for a Setup run from Downloads, never installed, that folder was Downloads)
+    static void UninstallKeepsOthers()
+    {
+        var def = @"C:\Users\Ann\AppData\Local\Programs\Triforce";
+        var known = new[] { @"C:\Users\Ann", @"C:\Users\Ann\Downloads", @"C:\Users\Ann\Desktop", @"C:\Users\Ann\AppData\Local" };
+        Check(Uninstaller.Dedicated(def, def, known), "the default install folder is the launcher's");
+        Check(Uninstaller.Dedicated(@"D:\Triforce", def, known), "a folder named Triforce is");
+        Check(!Uninstaller.Dedicated(@"C:\Users\Ann\Downloads", def, known), "Downloads is not");
+        Check(!Uninstaller.Dedicated(@"C:\Users\Ann", def, known), "the account's folder is not");
+        Check(!Uninstaller.Dedicated(@"C:\Users", def, known), "a folder above it is not");
+        Check(!Uninstaller.Dedicated(@"D:\", def, known), "a drive's root is not");
+        Check(!Uninstaller.Dedicated(@"D:\Games", def, known), "a folder of the player's own is not");
+        var c = Uninstaller.RemoveCommand(@"C:\Users\Ann\Downloads", false);
+        Check(!c.Contains("rmdir /s"), "outside a folder of its own, no folder is removed whole: " + c);
+        Check(c.Contains(@"del /f /q ""C:\Users\Ann\Downloads\TriforceSetup*.exe"""), "its exe goes");
+        Check(c.EndsWith(@"rmdir ""C:\Users\Ann\Downloads"" 2>nul"), "the folder itself only when empty (no /s)");
+        var c2 = Uninstaller.RemoveCommand(def, true);
+        Check(c2.Contains(@"rmdir /s /q """ + def + @"\tools""") && c2.Contains(@"rmdir /s /q """ + def + @"\downloads"""), "its own folders go in its own folder");
+        Check(c2.Contains(@"rmdir /s /q """ + def + @"\randomizer""") && !c.Contains("randomizer"), "the randomizer's choices and work with them, only from a folder of its own");
+        Check(!c2.Contains(@"rmdir /s /q """ + def + @""""), "but never the folder whole");
+
+        // (a Setup that is not installed, run from Downloads beside the player's files: nothing of that folder goes)
+        var root = NewRoot("uninstall-downloads");
+        var downloads = Path.Combine(root, "Downloads");
+        var self = Path.Combine(downloads, BuildInfo.SetupAsset);
+        Directory.CreateDirectory(downloads);
+        File.WriteAllText(self, "launcher bytes");
+        File.WriteAllText(Path.Combine(downloads, "photo.jpg"), "the player's");
+        var ctx = Ctx(root, self);
+        Equal(null, ctx.InstalledDir, "not installed");
+        var plan = new Uninstaller(ctx).Describe();
+        Check(plan.Keeps.Any(k => k.Contains(downloads)), "the plan says the Setup's folder stays");
+        new Uninstaller(ctx).Run();
+        Thread.Sleep(3500);
+        Check(File.Exists(Path.Combine(downloads, "photo.jpg")) && File.Exists(self), "the Setup's folder is left as it was");
+
+        // (installed: its files and folders go, the player's file put beside them stays, and so the folder)
+        var root2 = NewRoot("uninstall-installed");
+        var self2 = Path.Combine(root2, "Downloads", BuildInfo.SetupAsset);
+        Directory.CreateDirectory(Path.GetDirectoryName(self2)!);
+        File.WriteAllText(self2, "launcher bytes");
+        var ctx2 = Ctx(root2, self2);
+        var exe = new Installer(ctx2).Run(new Installer(ctx2).DefaultDir, desktop: false, startMenu: false);
+        var idir = Path.GetDirectoryName(exe)!;
+        Directory.CreateDirectory(Path.Combine(idir, "tools", "x"));
+        File.WriteAllText(Path.Combine(idir, "notes.txt"), "the player's");
+        new Uninstaller(ctx2).Run();
+        Thread.Sleep(3500);
+        Check(!File.Exists(exe) && !Directory.Exists(Path.Combine(idir, "tools")), "installed: its exe and tools gone");
+        Check(File.Exists(Path.Combine(idir, "notes.txt")), "and a file of the player's there stays");
+        Check(File.Exists(self2), "the downloaded Setup it was installed from stays");
     }
 
     // ---- report, languages ----
@@ -392,6 +504,11 @@ static partial class Tests
         var o = Report.NoName(text, @"C:\Users\Ann", @"C:\Users\ANN~1");
         Equal(@"%USERPROFILE%\AppData\x and %USERPROFILE%//Games and C:\Users\Anna\y and %USERPROFILE%\Temp", o, "the account's folder read as %USERPROFILE%");
         Equal("b\nc", Report.Tail("a\nb\nc\n\n", 2).Replace("\r", ""), "tail");
+        // ((Triforce) 11-24) the switches set, by their names alone, in order; the PC's threads and RAM
+        Equal("Switches set: HOOKSHOT_JOBS, HOS_LOG_FILE, RX_VK_AA (their values are left out)",
+              Report.Switches(new[] { "PATH", "RX_VK_AA", "HOS_LOG_FILE", "HOOKSHOT_JOBS", "RX_", "USERNAME", "RX_VK_AA" }), "the switches set");
+        Equal("Switches set: none", Report.Switches(new[] { "PATH", "TEMP" }), "no switch set");
+        Check(Report.Pc().StartsWith("PC: " + Environment.ProcessorCount + " threads"), "the PC's threads");
     }
 
     static void LanguagesTest()

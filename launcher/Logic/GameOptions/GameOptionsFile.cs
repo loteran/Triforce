@@ -21,6 +21,7 @@ public sealed class GameOptionsFile : IGameOptionValues
     Dictionary<string, string> raw = new(StringComparer.Ordinal);   // (each key's last value, trimmed as ini_merge.h does)
     Dictionary<string, int> read = new(StringComparer.Ordinal);     // (each row's value as the game reads this file)
     readonly Dictionary<string, int> set = new(StringComparer.Ordinal);   // (the rows the launcher changed: their new values)
+    bool customSizeUsed;   // (the launcher gave Custom another size, or took the entered one back: Save empties output_custom_size)
 
     GameOptionsFile(string path, (int W, int H)? mainScreen)
     {
@@ -31,12 +32,16 @@ public sealed class GameOptionsFile : IGameOptionValues
 
     /// <summary>The game folder's options. mainScreen: the main monitor's size in pixels, for a file from before
     /// options_version 6 whose Ultrawide is 1 (then "Monitor's shape": the game reads it as the shape nearest the main
-    /// monitor's); without it such a 1 is read as 16:9, as the game does where it cannot ask. A missing file is all defaults.</summary>
+    /// monitor's). Without it (the launcher has none off Windows) that row is the game's to read: the game knows its
+    /// screen on every system, and a guess here would be written as the player's choice. The row then stays 1 and the
+    /// file stays at its version (WaitsForGame). A missing file is all defaults.</summary>
     public static GameOptionsFile Load(string gameFolder, (int W, int H)? mainScreen = null) =>
         new(System.IO.Path.Combine(gameFolder, GameOptionsSchema.FileName), mainScreen);
 
     /// <summary>The file was there when it was last read.</summary>
     public bool Exists { get; private set; }
+    /// <summary>The main monitor's size it was loaded with (the Output resolution's Screen shows it).</summary>
+    public (int W, int H)? Screen => mainScreen;
     /// <summary>Its options_version (0: none, a file from before the line, or no file).</summary>
     public int Version { get; private set; }
 
@@ -47,6 +52,7 @@ public sealed class GameOptionsFile : IGameOptionValues
         var text = Exists ? File.ReadAllText(Path, Encoding.Latin1) : "";
         Parse(text);
         set.Clear();
+        customSizeUsed = false;
     }
 
     void Parse(string text)
@@ -81,15 +87,22 @@ public sealed class GameOptionsFile : IGameOptionValues
         return (int)Math.Clamp(v, int.MinValue, int.MaxValue);
     }
 
-    /// <summary>Each row's value as the game reads the file at its start (menu_init): the last line's, in the row's range;
-    /// then the rules for a file of an older options_version (the defaults that changed: such a file wrote the old one
-    /// whether chosen or not), the old dynamic_resolution key, the Microphone without a device's name.</summary>
+    /// <summary>Each saved value as the game reads the file at its start (menu_init), by its key (every row's with a line of its
+    /// own, and the merged rows' parts): the last line's, in its range; then the rules for a file of an older options_version
+    /// (the defaults that changed: such a file wrote the old one whether chosen or not; version 8's moves of the rows that
+    /// went), the old dynamic_resolution key, the Microphone without a device's name.</summary>
     Dictionary<string, int> Effective(Dictionary<string, string> lines, bool exists)
     {
         var v = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var r in GameOptionsSchema.All)
+        foreach (var r in GameOptionsSchema.All.Where(r => !r.IsMerged))
             v[r.Key] = exists && lines.TryGetValue(r.Key, out var s) ? r.AsRead(Atoi(s)) : r.Default;
+        foreach (var p in GameOptionsSchema.Parts.Values)
+            v[p.Key] = exists && lines.TryGetValue(p.Key, out var s) ? p.AsRead(Atoi(s)) : p.Default;
         if (!exists) return v;
+        // (Custom's size: the file's own two numbers, not each kept to its row's ends, as the game reads them)
+        (v[GameOptionsSchema.OutputWidthKey], v[GameOptionsSchema.OutputHeightKey]) = GameOptionsSchema.CustomRowsRead(
+            lines.TryGetValue(GameOptionsSchema.OutputWidthKey, out var cw) ? Atoi(cw) : 0,
+            lines.TryGetValue(GameOptionsSchema.OutputHeightKey, out var ch) ? Atoi(ch) : 0);
         foreach (var (key, value) in Migrated(lines)) if (v.ContainsKey(key)) v[key] = value;
         if (!lines.ContainsKey(GameOptionsSchema.ResolutionKey) && lines.TryGetValue("dynamic_resolution", out var dyn))
             v[GameOptionsSchema.ResolutionKey] = Atoi(dyn) != 0 ? 0 : 1;
@@ -97,8 +110,19 @@ public sealed class GameOptionsFile : IGameOptionValues
         return v;
     }
 
+    /// <summary>A file from before options_version 6 with Ultrawide 1, "Monitor's shape", and no main monitor known here to
+    /// read it by: the launcher cannot say which shape that is (on a 3440x1440 display the game reads 21:9). It leaves the
+    /// row for the game: not shown as another value, and Save neither writes the older file's rules' values nor raises its
+    /// options_version, because a file at the current version with ultrawide=1 means 16:10. Until the game has saved the
+    /// file, the game reads the launcher's other changes by that older version's rules. A row the launcher's user sets
+    /// here is a choice among the current shapes, and ends the wait.</summary>
+    bool WaitsForGame(Dictionary<string, string> lines) =>
+        mainScreen == null && (lines.TryGetValue(GameOptionsSchema.VersionKey, out var v) ? Atoi(v) : 0) < 6 &&
+        lines.TryGetValue(GameOptionsSchema.UltrawideKey, out var row) && Atoi(row) == 1;
+
     /// <summary>menu_init's rules for a file of an older options_version, as key and the value the game takes in its place
-    /// (only the keys whose value it changes). The Debug tab's keys too: the game's readers before the menu take the same rules.</summary>
+    /// (only the keys whose value it changes). The Debug tab's keys too: the game's readers before the menu take the same
+    /// rules. Not the Ultrawide row's old 1, nor the Output resolution that depends on it, while that waits for the game.</summary>
     List<(string Key, int Value)> Migrated(Dictionary<string, string> lines)
     {
         var list = new List<(string, int)>();
@@ -107,6 +131,21 @@ public sealed class GameOptionsFile : IGameOptionValues
         void Force(string key, int value)
         {
             if (!lines.TryGetValue(key, out var s) || Atoi(s) != value) list.Add((key, value));
+        }
+        var nativeOld = version < 8 || (version == 8 && (lines.ContainsKey(GameOptionsSchema.OutputWidthKey) || lines.ContainsKey(GameOptionsSchema.OutputHeightKey) || lines.ContainsKey(GameOptionsSchema.CustomSizeKey)));
+        // ((Triforce, options_version 8) merged_rows.h migrate: the handheld profile is the Output resolution's 1536x864, the
+        // shared stick dead zone each stick's own where it had none of its own. The other rows that went move nothing; their
+        // lines stay until the game's next save drops them. A 436f9ac-based build's 7 has none of these lines: nothing moves)
+        if (nativeOld)
+        {
+            if (lines.TryGetValue("handheld_profile", out var hh) && Atoi(hh) != 0) Force(GameOptionsSchema.OutputResKey, GameOptionsSchema.HandheldOutput);
+            var old = lines.TryGetValue("stick_dead_zone", out var sz) ? Atoi(sz) : 0;
+            var shared = old is > 0 and < 6 ? GameOptionsSchema.SharedZone[old] : -1;
+            foreach (var key in new[] { "left_stick_dead_zone", "right_stick_dead_zone" })
+            {
+                var own = lines.TryGetValue(key, out var s) ? GameOptionsSchema.Get(key).AsRead(Atoi(s)) : -1;
+                if (own < 0 && shared != own) list.Add((key, shared));
+            }
         }
         if (!hasVersion) Force("game_speed", 1);
         if (version < 4) Force("descriptor_reuse", 1);
@@ -118,9 +157,24 @@ public sealed class GameOptionsFile : IGameOptionValues
         if (version < 6)
         {
             Force("tail_early", 1);
-            if (lines.TryGetValue("ultrawide", out var uw) && Atoi(uw) == 1) Force("ultrawide", NearestShape(mainScreen));
+            if (!WaitsForGame(lines) && lines.TryGetValue("ultrawide", out var uw) && Atoi(uw) == 1) Force("ultrawide", NearestShape(mainScreen));
         }
         if (version < 7) Force("frame_pacing", 1);
+        // (before 8 the Output resolution's 5120x1440 and 5120x2160 were the game's frame, and the Ultrawide row gave the
+        // picture's shape there too: output_sizes.h output_res_read, with the row as the game reads it)
+        if (version < 9 && !WaitsForGame(lines) && lines.TryGetValue(GameOptionsSchema.OutputResKey, out var res))
+        {
+            var row = lines.TryGetValue(GameOptionsSchema.UltrawideKey, out var shape) ? Math.Clamp(Atoi(shape), 0, 3) : 0;
+            if (version < 6 && row == 1) row = NearestShape(mainScreen);
+            var legacy = nativeOld;
+            var now = GameOptionsSchema.OutputResRead(Atoi(res), legacy ? version : 7, row);
+            if (legacy && now is 7 or 8) now++;
+            if ((version < 8 || legacy) && lines.TryGetValue("handheld_profile", out var handheld) && Atoi(handheld) != 0) now = 7;
+            if (now != Atoi(res)) Force(GameOptionsSchema.OutputResKey, now);
+        }
+        // Native 0.6 still wrote the old profile row in version 9. Stock version 8 ignores it.
+        if (version == 9 && lines.TryGetValue("handheld_profile", out var profile) && Atoi(profile) != 0)
+            Force(GameOptionsSchema.OutputResKey, 7);
         return list;
     }
 
@@ -142,35 +196,49 @@ public sealed class GameOptionsFile : IGameOptionValues
 
     // ---- the values ----
 
-    /// <summary>A row's value: the launcher's change, else what the game reads from the file (its default without a line).
-    /// KeyNotFoundException for a key that is no row (Raw has those).</summary>
+    /// <summary>A saved value by its key (a row's own line or a merged row's part): the launcher's change, else what the game
+    /// reads from the file (its default without a line).</summary>
+    int Value(string key) => set.TryGetValue(key, out var v) ? v : read[key];
+
+    /// <summary>A row's value as the game's menu shows it: the launcher's change, else what the game reads from the file (its
+    /// default without a line). A merged row's: the view of its parts (merged_rows.h); the Render resolution's: NativeStep while
+    /// the Upscaler is an engine's native AA (its saved value is then left for the engine's other steps). A merged row's part
+    /// by its own key: its saved value. KeyNotFoundException for any other key (Raw has those).</summary>
     public int Get(string key)
     {
-        GameOptionsSchema.Get(key);
-        return set.TryGetValue(key, out var v) ? v : read[key];
+        if (GameOptionsSchema.Part(key) != null) return Value(key);
+        var row = GameOptionsSchema.Get(key);
+        if (row.Merge != null) return row.Merge.Of(row.Parts!.Select(p => Value(p.Key)).ToArray());
+        if (key == GameOptionsSchema.ResolutionKey && GameOptionsSchema.FullScale(Value(GameOptionsSchema.UpscalerKey))) return GameOptionsSchema.NativeStep;
+        return Value(key);
     }
 
     /// <summary>A line's value as the file has it (the last line with that key, trimmed), null without one. Any key.</summary>
     public string? Raw(string key) => raw.GetValueOrDefault(key);
 
     /// <summary>A row's value's label as the game's menu shows it, the other rows as they are here (the Render resolution's
-    /// sizes, the Anti-aliasing while an upscaler draws, the Microphone's device).</summary>
+    /// sizes, the Anti-aliasing while an upscaler draws, the Microphone's device, Screen's and Custom's sizes, the shape of
+    /// an Output resolution that has its own).</summary>
     public string Label(string key) => GameOptionsSchema.Get(key).Label(Get(key), this);
 
-    /// <summary>The values a row offers with the other rows as they are here: the Render resolution's steps for the Upscaler
-    /// chosen (none with DLAA or a native AA), the Microphone's saved device, the row's own Choices otherwise. The value it has
-    /// now is always in the list (a hand-edited one where it would sit).</summary>
+    /// <summary>The values a row offers with the other rows as they are here: the Upscaler's engines (the one chosen by its
+    /// saved value: an engine's native AA is its engine here), the Render resolution's steps for the Upscaler chosen (Native
+    /// (100%), NativeStep, among DLSS's and FSR's), the Microphone's saved device, the row's own Choices otherwise. The value it
+    /// has now is always in the list (a hand-edited one where it would sit).</summary>
     public IReadOnlyList<GameOptionChoice> ChoicesOf(string key)
     {
         var row = GameOptionsSchema.Get(key);
         if (row.Kind == GameOptionKind.Slider) return Array.Empty<GameOptionChoice>();
+        var now = Get(key);
         var values = key switch
         {
-            GameOptionsSchema.ResolutionKey => GameOptionsSchema.ResolutionSteps(Get(GameOptionsSchema.UpscalerKey)).ToList(),
+            GameOptionsSchema.ResolutionKey => GameOptionsSchema.ResolutionSteps(Value(GameOptionsSchema.UpscalerKey)).ToList(),
+            GameOptionsSchema.UpscalerKey => GameOptionsSchema.UpscalerOrder.Select(e => e == GameOptionsSchema.Engine(now) ? now : e).ToList(),
             GameOptionsSchema.MicKey => Raw(GameOptionsSchema.MicDeviceKey) is { Length: > 0 } ? new List<int> { 0, 1, 2 } : new List<int> { 0, 1 },
+            // (an Output resolution of its own shape: the row has nothing to choose, as in the menu)
+            GameOptionsSchema.UltrawideKey when GameOptionsSchema.OutputShaped(this) => new List<int> { Get(key) },
             _ => row.Choices.Select(c => c.Value).ToList(),
         };
-        var now = Get(key);
         if (!values.Contains(now)) values.Add(now);
         if (key == GameOptionsSchema.GpuKey)
         {
@@ -182,57 +250,125 @@ public sealed class GameOptionsFile : IGameOptionValues
         return values.Select(v => new GameOptionChoice(v, row.Label(v, this))).ToList();
     }
 
-    /// <summary>The rows the launcher changed since the file was read, with their new values (Save writes these).</summary>
+    /// <summary>The Custom size the game's menu keeps beside a screen's (output_custom_size, read as the menu reads it,
+    /// read_remembered_custom: under any Output resolution, a size the two rows can hold), null when there is none or the
+    /// launcher has used it up.</summary>
+    public (int W, int H)? EnteredCustomSize
+    {
+        get
+        {
+            if (customSizeUsed) return null;
+            if (Raw(GameOptionsSchema.CustomSizeKey) is not { } text) return null;
+            var x = text.IndexOfAny(new[] { 'x', 'X' });
+            if (x <= 0 || !text.All(c => c is >= '0' and <= '9' or 'x' or 'X') || text.Count(c => c is 'x' or 'X') != 1) return null;
+            int w = Atoi(text[..x]), h = Atoi(text[(x + 1)..]);
+            var (width, height) = (GameOptionsSchema.Get(GameOptionsSchema.OutputWidthKey), GameOptionsSchema.Get(GameOptionsSchema.OutputHeightKey));
+            return w >= width.Lo && w <= width.Hi && h >= height.Lo && h <= height.Hi ? (w, h) : null;
+        }
+    }
+
+    /// <summary>The saved values the launcher changed since the file was read, by their keys in the file (a merged row's are
+    /// its parts'), with their new values (Save writes these).</summary>
     public IReadOnlyDictionary<string, int> Changes => set;
 
-    /// <summary>The file's lines that are no row here, in order, as (key, value): the KeptKeys and pad_/key_ lines, and
+    /// <summary>The file's lines that are no value here, in order, as (key, value): the KeptKeys and pad_/key_ lines, and
     /// any key nobody knows (kept as it is). Lines without a key (blank, a comment) are kept too but not listed.</summary>
     public IReadOnlyList<(string Key, string Value)> OtherLines =>
-        lines.Select(l => (Key: KeyOf(l), Line: l)).Where(x => x.Key != null && GameOptionsSchema.ByKey(x.Key) == null)
+        lines.Select(l => (Key: KeyOf(l), Line: l)).Where(x => x.Key != null && !GameOptionsSchema.IsValueKey(x.Key))
             .Select(x => (x.Key!, x.Line[(x.Key!.Length + 1)..])).ToList();
 
     /// <summary>OtherLines' keys that neither the schema nor KeptKeys knows.</summary>
     public IReadOnlyList<string> UnknownKeys => OtherLines.Select(o => o.Key).Where(k => !GameOptionsSchema.IsKept(k)).Distinct().ToList();
 
-    /// <summary>Sets a row as the game's menu would (set_row): the value inside its range and on its steps (GameOptionRow.Clamp);
-    /// the Quality preset sets its rows (PresetValues, the Render resolution then on the Upscaler's nearest step); another
-    /// Upscaler moves the Render resolution to its nearest step; a row that is not PresetExempt, changed, turns the preset
-    /// back to Custom. Returns the value set. Nothing is written until Save.</summary>
+    /// <summary>Sets a row as the game's menu would (set_row): the value inside its range and on its steps (GameOptionRow.Clamp).
+    /// A merged row sets its parts (merged_rows.h *_set: one of a pair chosen, the other Off). The Upscaler takes an engine as
+    /// upscaler_rows.h step_engine does: the Render resolution's Native (100%) goes with it (the game's own at 100% becomes the
+    /// engine's native AA and back), the Render resolution then on the engine's nearest step; an engine's native AA value
+    /// (DLAA 2, FSR 4's 5, FSR 3.1's 6) is set as it is. The Render resolution's NativeStep makes the Upscaler its engine's
+    /// native AA (the game's own: 100%); another step with a native AA makes it the engine again (step_resolution). A merged
+    /// row's part by its own key: in its range. Returns the row's value afterwards. Nothing is written until Save.
+    /// (options_version 8: no Quality preset turns back to Custom.)</summary>
     public int Set(string key, int value)
     {
-        var row = GameOptionsSchema.Get(key);
-        var v = row.Clamp(value);
-        if (key == GameOptionsSchema.PresetKey)
+        if (GameOptionsSchema.Part(key) is { } part)
         {
-            Put(key, v);
-            foreach (var (k, pv) in GameOptionsSchema.PresetValues(v)) Put(k, pv);
-            if (v > 0) Put(GameOptionsSchema.ResolutionKey, GameOptionsSchema.SnapResolution(Get(GameOptionsSchema.UpscalerKey), Get(GameOptionsSchema.ResolutionKey)));
-            return v;
+            Put(key, part.AsRead(value));
+            return Value(key);
         }
-        var changed = Get(key) != v;
-        Put(key, v);
-        if (key == GameOptionsSchema.UpscalerKey)
-            Put(GameOptionsSchema.ResolutionKey, GameOptionsSchema.SnapResolution(v, Get(GameOptionsSchema.ResolutionKey)));
-        if (changed && !row.PresetExempt) Put(GameOptionsSchema.PresetKey, 0);
-        return v;
+        var row = GameOptionsSchema.Get(key);
+        if (row.Merge != null)
+        {
+            var parts = row.Parts!;
+            var split = row.Merge.Split(row.Clamp(value), parts.Select(p => Value(p.Key)).ToArray());
+            for (var i = 0; i < parts.Count; i++) Put(parts[i].Key, parts[i].AsRead(split[i]));
+            return Get(key);
+        }
+        const string Up = GameOptionsSchema.UpscalerKey, Res = GameOptionsSchema.ResolutionKey;
+        if (key == Up)
+        {
+            var v = row.Clamp(value);
+            var e = GameOptionsSchema.Engine(v);
+            if (!GameOptionsSchema.FullScale(v) && e != GameOptionsSchema.Engine(Value(Up)) && GameOptionsSchema.NativeSize(Value(Up), Value(Res)))
+            {
+                if (e == 0) Put(Res, 1);   // (the game's own at 100%)
+                else v = GameOptionsSchema.NativeOf(e);
+            }
+            else if (!GameOptionsSchema.FullScale(v) && e == GameOptionsSchema.Engine(Value(Up))) v = Value(Up);   // (its engine already: as it is)
+            Put(Up, v);
+            Put(Res, GameOptionsSchema.SnapResolution(v, Value(Res)));
+            return Get(key);
+        }
+        if (key == Res)
+        {
+            var up = Value(Up);
+            if (value == GameOptionsSchema.NativeStep)
+            {
+                if (GameOptionsSchema.Engine(up) == 0) Put(Res, 1);
+                else Put(Up, GameOptionsSchema.NativeOf(GameOptionsSchema.Engine(up)));
+                return Get(key);
+            }
+            if (GameOptionsSchema.FullScale(up)) Put(Up, GameOptionsSchema.Engine(up));
+            Put(Res, row.Clamp(value));
+            return Get(key);
+        }
+        var next = row.Clamp(value);
+        var changed = Get(key) != next;
+        // Custom edits replace the remembered pair; choosing another output restores it, as the game's menu does.
+        if (changed && key is GameOptionsSchema.OutputWidthKey or GameOptionsSchema.OutputHeightKey) customSizeUsed = true;
+        if (changed && key == GameOptionsSchema.OutputResKey && EnteredCustomSize is { } entered)
+        {
+            Put(GameOptionsSchema.OutputWidthKey, entered.W);
+            Put(GameOptionsSchema.OutputHeightKey, entered.H);
+            customSizeUsed = true;
+        }
+        Put(key, next);
+        return Get(key);
     }
 
     void Put(string key, int v)
     {
-        if (read[key] == v) set.Remove(key);   // (what the game reads from the file already: nothing to write)
+        // (what the game reads from the file already: nothing to write. ((Triforce) 11-22) But for the GPU device row's card chosen
+        // again while the file has no name for it, or another one (a number saved before 11-20, in Windows' order): its number and
+        // name are written, as the game finds the card by the name first; nothing was written before and the number decided)
+        if (read[key] == v && !(key == GameOptionsSchema.GpuKey && GpuNameDiffers(v))) set.Remove(key);
         else set[key] = v;
     }
 
-    /// <summary>The benchmark's recommendations (key to value): the Quality preset first when it is one of them, then each
-    /// other row with Set's rules (so a row the preset set to the same value leaves it as it is; one that differs, and is not
-    /// PresetExempt, makes it Custom, as in the game). KeyNotFoundException, and nothing set, for a key that is no row.
-    /// Returns the rows' values afterwards, for the keys given. Nothing is written until Save.</summary>
+    bool GpuNameDiffers(int v) =>
+        GameOptionsSchema.GpuNameOf(v) is { } name && (Raw(GameOptionsSchema.GpuNameKey) ?? "").Trim() != AsFileText(name);
+
+    /// <summary>((Triforce, 11-26) A text as the file holds it: its UTF-8 bytes, each one char of the Latin-1 text the file is read and
+    /// written as. Written as Latin-1 directly, a GPU name with (R) or (TM) signs came out as other bytes, and the game, which reads the
+    /// file as UTF-8, did not find the card by its name.</summary>
+    static string AsFileText(string s) => Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(s));
+
+    /// <summary>The benchmark's recommendations (key to value), each with Set's rules, in the order given. KeyNotFoundException,
+    /// and nothing set, for a key that is no row (nor a merged row's part). Returns the values afterwards, for the keys given.
+    /// Nothing is written until Save.</summary>
     public IReadOnlyDictionary<string, int> Apply(IReadOnlyDictionary<string, int> values)
     {
-        foreach (var k in values.Keys) GameOptionsSchema.Get(k);
-        if (values.TryGetValue(GameOptionsSchema.PresetKey, out var p)) Set(GameOptionsSchema.PresetKey, p);
-        foreach (var (k, v) in values)
-            if (k != GameOptionsSchema.PresetKey) Set(k, v);
+        foreach (var k in values.Keys) if (GameOptionsSchema.Part(k) == null) GameOptionsSchema.Get(k);
+        foreach (var (k, v) in values) Set(k, v);
         return values.Keys.ToDictionary(k => k, Get, StringComparer.Ordinal);
     }
     public IReadOnlyDictionary<string, int> Apply(Dictionary<string, int> values) => Apply((IReadOnlyDictionary<string, int>)values);
@@ -243,13 +379,14 @@ public sealed class GameOptionsFile : IGameOptionValues
     /// get its value, every other line stays exactly as the file has it (so a line changed outside since Load is kept, as
     /// the game's merge keeps it), a changed row the file has no line for is added before options_version. A file of an
     /// older options_version is brought up to the current one as the game would read it (the values its rules give are
-    /// written, options_version=7), so the game does not read the launcher's values by the old rules. The whole file is
+    /// written, options_version=9), so the game does not read the launcher's values by the old rules; not while an old
+    /// Monitor's shape waits for the game (WaitsForGame). The whole file is
     /// written beside it as .new and then put in its place: a reader never meets half a file, and a failure leaves the old
     /// one (IOException). Nothing to write: nothing written. The caller refuses while the game runs (Game.IsRunning).
     /// Afterwards this object holds the file as written.</summary>
     public void Save()
     {
-        if (set.Count == 0) return;
+        if (set.Count == 0) { customSizeUsed = false; return; }
         var exists = File.Exists(Path);
         var text = exists ? File.ReadAllText(Path, Encoding.Latin1) : "";
         var disk = SplitLines(text);
@@ -260,18 +397,36 @@ public sealed class GameOptionsFile : IGameOptionValues
 
         var write = new Dictionary<string, string>(StringComparer.Ordinal);
         var hasVersion = diskRaw.TryGetValue(GameOptionsSchema.VersionKey, out var vs);
-        if (exists && (!hasVersion || Atoi(vs!) < GameOptionsSchema.CurrentVersion))
+        // (an old Monitor's shape the launcher cannot read: the file keeps its version and its rules, for the game; unless
+        // the row is set here, which is a choice among the current shapes)
+        var waits = WaitsForGame(diskRaw) && !set.ContainsKey(GameOptionsSchema.UltrawideKey);
+        if (exists && !waits)
         {
             foreach (var (k, v) in Migrated(diskRaw)) write[k] = v.ToString(CultureInfo.InvariantCulture);
             if (!diskRaw.ContainsKey(GameOptionsSchema.ResolutionKey) && diskRaw.TryGetValue("dynamic_resolution", out var dyn))
                 write[GameOptionsSchema.ResolutionKey] = (Atoi(dyn) != 0 ? 0 : 1).ToString(CultureInfo.InvariantCulture);
         }
         foreach (var (k, v) in set) write[k] = v.ToString(CultureInfo.InvariantCulture);
+        // An older native launcher left this line behind. Keep it consistent when the current output row changes.
+        if (!waits && diskRaw.ContainsKey("handheld_profile"))
+        {
+            var output = write.TryGetValue(GameOptionsSchema.OutputResKey, out var written) ? Atoi(written) : Get(GameOptionsSchema.OutputResKey);
+            write["handheld_profile"] = output == GameOptionsSchema.HandheldOutput ? "1" : "0";
+        }
         // ((Triforce) 11-20) the GPU device row's card by its name too: the game finds it by the name first, so the number
         // counted in Windows' order (no triforce_gpus.txt before the game's first run) no longer picks another card. Auto: empty
         if (set.TryGetValue(GameOptionsSchema.GpuKey, out var gpu))
-            write[GameOptionsSchema.GpuNameKey] = (GameOptionsSchema.GpuNameOf(gpu) ?? "").Replace('\r', ' ').Replace('\n', ' ');
-        var bump = !exists || !hasVersion || Atoi(vs!) < GameOptionsSchema.CurrentVersion;
+            write[GameOptionsSchema.GpuNameKey] = AsFileText((GameOptionsSchema.GpuNameOf(gpu) ?? "").Replace('\r', ' ').Replace('\n', ' '));
+        // (Custom's size is its two sides together: the launcher shows the pair as the game takes it (Effective: 7680x4320 in
+        // the file is 5120x2880), so a change of one side is a change of that pair. Written with only the changed side,
+        // 3840 beside the file's 4320 would be another size than the one shown. Both sides whenever either is written)
+        foreach (var (side, other) in new[] { (GameOptionsSchema.OutputWidthKey, GameOptionsSchema.OutputHeightKey),
+                                              (GameOptionsSchema.OutputHeightKey, GameOptionsSchema.OutputWidthKey) })
+            if (write.ContainsKey(side) && !write.ContainsKey(other)) write[other] = Get(other).ToString(CultureInfo.InvariantCulture);
+        // (emptied, as the menu writes it with none kept; only where the file has the line)
+        if (customSizeUsed && diskRaw.TryGetValue(GameOptionsSchema.CustomSizeKey, out var kept) && kept.Length > 0)
+            write[GameOptionsSchema.CustomSizeKey] = "";
+        var bump = !waits && (!exists || !hasVersion || Atoi(vs!) < GameOptionsSchema.CurrentVersion);
         if (bump) write[GameOptionsSchema.VersionKey] = GameOptionsSchema.CurrentVersion.ToString(CultureInfo.InvariantCulture);
 
         var outLines = new List<string>(disk.Count + write.Count);
@@ -283,7 +438,7 @@ public sealed class GameOptionsFile : IGameOptionValues
             else outLines.Add(l);
         }
         var missing = write.Keys.Where(k => !done.Contains(k) && k != GameOptionsSchema.VersionKey)
-            .OrderBy(k => GameOptionsSchema.ByKey(k) is { } r ? IndexOf(r) : int.MaxValue).Select(k => k + "=" + write[k]).ToList();
+            .OrderBy(k => GameOptionsSchema.RowOfLine(k) is { } r ? IndexOf(r) : int.MaxValue).Select(k => k + "=" + write[k]).ToList();
         var at = outLines.FindIndex(l => KeyOf(l) == GameOptionsSchema.VersionKey);
         if (at < 0) at = outLines.Count;
         outLines.InsertRange(at, missing);
@@ -296,6 +451,7 @@ public sealed class GameOptionsFile : IGameOptionValues
         Exists = true;
         Parse(sb.ToString());
         set.Clear();
+        customSizeUsed = false;
     }
 
     static int IndexOf(GameOptionRow r)

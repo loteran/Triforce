@@ -19,6 +19,8 @@
    own procs (program builders, native images, sparse tile layouts, recording modes). The SDK's exports reach the
    same functions as the proc table (nvn2_dispatch, from gen/nvn2_exports.c). */
 #include "hos.h"
+#include "host_alloc.h"   /* ((Triforce, 11-22, OS-04) allocations that wait at Windows' commit limit before they answer NULL) */
+#include "shadow_slot.h"   /* ((Triforce, 11-21, TEX-85) a character's shadow map's storage in steps) */
 #include "guest_bounds.h"   /* ((Triforce) hos_span_ok: the game's first and count checked without an int overflow) */
 #include "../gpu/render/rx_nvn.h"
 #include <stdio.h>
@@ -184,7 +186,22 @@ NV(nvnDeviceInitialize) {
     RET(1);
 }
 NV(nvnDeviceFinalize) { ((nvn_dev *)P(0))->magic = 0; }
-NV(nvnDeviceGetProcAddress) { RET(U64(1) ? nvn_native_proc((const char *)GP(U64(1))) : 0); }
+/* ((Triforce) A proc name the game passes: read only inside guest memory and up to 255 characters, copied into out ("" when
+   it is not a string there). It was read in place to its end, which a pointer near the window's end (or no end) took past
+   the guest's memory into the host's */
+static const char *guest_name(uint64_t a, char *out, size_t cap) {
+    out[0] = 0;
+    const uint64_t room = a && a < (uint64_t)HOS_SPACE_END ? (uint64_t)HOS_SPACE_END - a : 0;
+    const size_t lim = room < cap ? (size_t)room : cap;
+    const char *s = lim ? (const char *)hos_guest_range(a, lim) : NULL;
+    const char *end = s ? (const char *)memchr(s, 0, lim) : NULL;
+    if (end) memcpy(out, s, (size_t)(end - s) + 1);
+    return out;
+}
+NV(nvnDeviceGetProcAddress) {
+    char name[256];
+    RET(U64(1) ? nvn_native_proc(guest_name(U64(1), name, sizeof name)) : 0);
+}
 /* (hookshot) API version 231.40: OoT (SDK 22.2.8) skips its graphics setup unless the minor is >= 40 (main
    0x8348c11c); MKW's driver said 39, which MKW accepts too. */
 /* The Switch 2 NVN2 driver's device limits: its nvnDeviceGetInteger (sdk+0x65b680) run for every id under
@@ -245,6 +262,11 @@ NV(nvnDeviceSetWindowOriginMode) {
     ((nvn_dev *)P(0))->origin = U32(1);
     hos_log("nvn: window origin %s", U32(1) ? "upper left" : "lower left");
 }
+/* (Triforce) what the game set (NVN's default, 0, before it sets one), as the driver answers. Without them a caller got
+   the "not implemented" stub's 0: lower left to a game that set upper left, so code that lays its own drawing over the
+   game's picture by the answer (a mod's overlay) drew it upside down */
+NV(nvnDeviceGetWindowOriginMode) { RET(((const nvn_dev *)P(0))->origin); }
+NV(nvnDeviceGetDepthMode) { RET(((const nvn_dev *)P(0))->depth_mode); }
 NV(nvnDeviceSetDepthMode) {
     ((nvn_dev *)P(0))->depth_mode = U32(1);
     const LONG was = InterlockedExchange(&depth_minus_w, U32(1) == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
@@ -308,6 +330,8 @@ NV(nvnMemoryPoolInitialize) {
     o->gpu = b->mem;
     hos_gpu_track(o->gpu, o->size, 1);   /* (the CPU's writes to it reach the renderer through write watch) */
     rx_nvn_pool_created(o->gpu, o->size);
+    void hos_prompts_pool(uint64_t mem, uint64_t size);   /* ((Triforce) prompts.c: the button prompts' textures, changed in place) */
+    hos_prompts_pool(o->mem, o->size);
     OLOG("pool %#llx size %#llx flags %#x", (unsigned long long)o->gpu, (unsigned long long)o->size, o->flags);
     RET(1);
 }
@@ -345,6 +369,8 @@ NV(nvnMemoryPoolFinalize) {
         ReleaseSRWLockExclusive(&vmap_lock);
     } else if (o->mem && o->magic == NVN_MAGIC('P', 'O', 'O', 'L')) {
         hos_gpu_track(o->gpu, o->size, 0);
+        void hos_prompts_pool_gone(uint64_t mem);   /* ((Triforce) prompts.c: the prompts' textures no longer written there) */
+        hos_prompts_pool_gone(o->mem);
     } else if (o->mem) {
         /* a pool object finalized again (its magic gone with the first Finalize): its range was untracked then, and untracking
            it again took the counted entry of a newer live pool made over the same memory since (the actor heap's small pools
@@ -425,11 +451,17 @@ NV(nvnMemoryPoolFlushMappedRange) {   /* CPU writes are seen through write watch
     const nvn_pool *o = (const nvn_pool *)P(0);
     if (o) flush_note(c, 0, o->gpu + U64(1), U64(2));
 }
+/* ((Triforce, 12-03) the game's return address of the invalidate this thread is in, for the renderer's readbacks read late by
+   call site (gpu/vk/readback_late.h RX_VK_READBACK_LATE_SITES); 0 outside one */
+static _Thread_local uint64_t tl_nvn_call_lr;
+uint64_t hos_nvn_call_lr(void) { return tl_nvn_call_lr; }
 NV(nvnMemoryPoolInvalidateMappedRange) {   /* the CPU is about to read what the GPU wrote */
     if (no_pool(c, "invalidate mapped range")) return;
     const nvn_pool *o = (const nvn_pool *)P(0);
     flush_note(c, 1, o->gpu + U64(1), U64(2));
+    tl_nvn_call_lr = c->x[30];
     if ((int64_t)U64(1) >= 0) rx_nvn_invalidate(o->gpu + U64(1), U64(2));
+    tl_nvn_call_lr = 0;
 }
 NV(nvnMemoryPoolSetDebugLabel) {}
 /* NVNmappingRequest (0x28 bytes): physical pool (guest pointer), physical offset, virtual offset, size, storage class */
@@ -563,7 +595,9 @@ NV(nvnBufferFlushMappedRange) {
 NV(nvnBufferInvalidateMappedRange) {
     const nvn_buffer *o = (const nvn_buffer *)P(0);
     if (o->pool) flush_note(c, 1, POOL(o->pool)->gpu + (uint64_t)o->off + U64(1), U64(2));
+    tl_nvn_call_lr = c->x[30];
     if (o->pool) rx_nvn_invalidate(POOL(o->pool)->gpu + (uint64_t)o->off + U64(1), U64(2));
+    tl_nvn_call_lr = 0;
 }
 NV(nvnBufferSetDebugLabel) {}
 
@@ -673,17 +707,53 @@ static int no_builder(Ctx *c, const char *what) {
     if (told++ < 4) hos_log("nvn: %s of no texture builder (lr %#llx): 0", what, (unsigned long long)c->x[30]);
     return 1;
 }
+/* ((Triforce, 11-21, the performance audit's TEX-85, after Source A's) A character's shadow map reserves the storage of the
+   next step of sides up (shadow_slot.h), so that the render targets the game makes after it keep their addresses while its
+   side changes from frame to frame. HOS_SHADOW_BUCKET=<step> (384); 0: every texture its own size, as before; not set, 0
+   where the target heap is pinned (nn_applet.c hos_rt_pool_pinned). The layout of the side it reserves in *out, or 0 when it
+   reserves its own. The texture's own layout (nvn_tex_layout of its builder) is not changed anywhere */
+static int shadow_slot_layout(const nvn_texdesc *d, nvn_texlayout *out) {
+    extern int hos_rt_pool_pinned(void);
+    static int step = -1;
+    static volatile long stepped;
+    int now = step;
+    if (now < 0) {
+        const char *e = getenv("HOS_SHADOW_BUCKET");
+        const int pinned = hos_rt_pool_pinned();   /* (-1: the heap not sized yet: asked again at the next map) */
+        now = (int)hos_shadow_slot_step(e, pinned > 0);
+        if (e || pinned >= 0) {
+            step = now;
+            hos_log("nvn: a character's shadow map reserves the storage of the next multiple of %d up (HOS_SHADOW_BUCKET%s; 0: "
+                    "its own size, as before)", now, e ? "" : pinned > 0 ? ": the target heap is pinned, so 0" : ", 384 when not set");
+        }
+    }
+    const uint32_t side = hos_shadow_slot_side(d->target == NVN_TEXTURE_TARGET_2D, d->format, d->levels, d->depth, d->width,
+                                               d->height, (uint32_t)now);
+    if (!side || side == d->width) return 0;
+    nvn_texdesc slot = *d;
+    slot.width = slot.height = side;
+    nvn_tex_layout(&slot, out);
+    const long n = __atomic_add_fetch(&stepped, 1, __ATOMIC_RELAXED);   /* (as it doubles: how often the game asks) */
+    if (n >= 1024 && !(n & (n - 1)))
+        hos_log("nvn: shadow maps answered a stepped storage: %ld so far (the last %ux%u as %ux%u)", n, d->width, d->height, side, side);
+    return 1;
+}
 NV(nvnTextureBuilderGetStorageSize) {
     if (no_builder(c, "storage size")) { RET(0); return; }
-    nvn_texlayout L;
+    nvn_texlayout L, slot;
     nvn_tex_layout(&CTB(P(0))->d, &L);
     if (!L.bpb) hos_log("nvn: texture format %#x unknown: storage size 0", CTB(P(0))->d.format);
+    /* ((Triforce, 11-21, TEX-85) the larger of its own and its slot's) */
+    if (L.bpb && shadow_slot_layout(&CTB(P(0))->d, &slot) && slot.size > L.size) L.size = slot.size;
     RET(L.size);
 }
 NV(nvnTextureBuilderGetStorageAlignment) {
     if (no_builder(c, "storage alignment")) { RET(512); return; }
-    nvn_texlayout L;
+    nvn_texlayout L, slot;
     nvn_tex_layout(&CTB(P(0))->d, &L);
+    /* ((Triforce, 11-21, TEX-85) the slot's where it is the larger: one alignment for every side within a step, and the
+       texture's own still met) */
+    if (L.bpb && shadow_slot_layout(&CTB(P(0))->d, &slot) && slot.align > L.align) L.align = slot.align;
     RET(L.align);
 }
 NV(nvnTextureBuilderGetZCullStorageSize) { RET(0); }   /* no ZCull: nothing to store */
@@ -1088,6 +1158,7 @@ static int set_shaders(nvn_prog *o, int n, const uint8_t *sd, int stride) {
         }
     }
     o->serial = new_serial();
+    rx_nvn_program_created(o);   /* ((Triforce) the stages are in memory now: the back end loads what it kept ready for them) */
     return 1;
 }
 NV(nvnProgramSetShaders) { RET(set_shaders((nvn_prog *)P(0), I(1), (const uint8_t *)P(2), 16)); }
@@ -1244,7 +1315,47 @@ NV(nvnSyncWait) {
                             (unsigned long long)s->fence, (unsigned long long)U64(1), (unsigned long long)c->x[30],
                             (unsigned long long)rx_nvn_fence(), (unsigned long long)rx_nvn_replayed());
     if (!s->fenced) { RET(NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+    {   /* ((Triforce, 11-26, LAB ONLY) HOS_SYNC_SKIP_LR=<hex lr>: a blocking wait from that return address answers "signalled" at
+           once: what the game's own per-frame GPU wait costs, its readbacks left to their own write-back waits. NOT correct for
+           anything the game reads without a readback; never on by default) */
+        static uint64_t skip_lr = ~0ull;
+        if (skip_lr == ~0ull) skip_lr = getenv("HOS_SYNC_SKIP_LR") ? strtoull(getenv("HOS_SYNC_SKIP_LR"), NULL, 16) : 0;
+        if (skip_lr && c->x[30] == skip_lr && U64(1)) {
+            if (s->fenced == 1 && s->fence > rx_nvn_fence()) held_flush();
+            RET(NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+            return;
+        }
+    }
     if (s->fenced == 1 && s->fence > rx_nvn_fence()) held_flush();   /* (a wait flushes what it waits for) */
+    {   /* ((Triforce, 12-03) HOS_SYNC_AHEAD_LR=<hex lr>: one frame ahead of the GPU. OoT's main thread waits at lr 0x8042cde0, once a
+           frame, for the fence the Presentation Thread set at the end of the frame it has just handed over (two sync objects in
+           turn): the game's update then never overlaps the GPU's work on the frame before, and waited ~1.35 ms a frame for it at
+           his spot (0.35 at half the pixels). A wait from that return address is answered once the fence the same call site
+           waited for the time before is reached (the frame before's), so the GPU's frame runs beside the next update and the
+           game is never more than one frame ahead. What the game reads of the GPU's results goes through its readbacks, which
+           wait for their own write-backs; the replay draws from the captures taken at the submits, so the game's writes after
+           it do not reach the frame on its way. A fence at or below the one before (a sync object made again): waited for as
+           it is. On by default at that site (lab, his spot: 97.1 -> 104.2 fps; tour 100.3 -> 105.3, cell blinks 16 -> 0);
+           HOS_SYNC_AHEAD_LR=0: every wait as it is */
+        static uint64_t ahead_lr = ~0ull, before = 0;
+        if (ahead_lr == ~0ull) {   /* (on by default at OoT's site; =0: off) */
+            ahead_lr = getenv("HOS_SYNC_AHEAD_LR") ? strtoull(getenv("HOS_SYNC_AHEAD_LR"), NULL, 16) : 0x8042cde0ull;
+            hos_log("nvn: the game's per-frame GPU wait %s (HOS_SYNC_AHEAD_LR=%llx; 0: off)", ahead_lr
+                    ? "waits for the frame before's fence: one frame ahead of the GPU" : "waits for its own frame, as before",
+                    (unsigned long long)ahead_lr);
+        }
+        if (ahead_lr && c->x[30] == ahead_lr && s->fenced == 1 && U64(1)) {
+            const uint64_t f = s->fence, prev = before;
+            before = f;
+            if (prev && prev < f && rx_nvn_ahead_ok()) {   /* ((Triforce, 12-03) not while bindings read guest memory itself) */
+                const int64_t t0 = hos_now_ns();
+                const int ok = rx_nvn_wait(prev, U64(1));
+                wait_note(ok ? 0 : 1, t0);
+                RET(ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+                return;
+            }
+        }
+    }
     if (rx_nvn_wait(s->fence, 0)) { RET(NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     static int block = -1;   /* HOS_NVN_SYNC_BLOCK=1 (experiment): a poll waits for the GPU */
     if (block < 0) block = getenv("HOS_NVN_SYNC_BLOCK") != NULL;
@@ -1368,7 +1479,7 @@ static unsigned pool_class(size_t n) {
 static void *pool_get(size_t n, unsigned *cls) {
     const unsigned c = pool_off() ? POOL_MAX + 1 : pool_class(n);
     *cls = c;
-    if (c > POOL_MAX) return malloc(n);
+    if (c > POOL_MAX) return hos_xmalloc(n);   /* ((Triforce, OS-04) waits at the commit limit before it answers NULL: host_alloc.h) */
     AcquireSRWLockExclusive(&pool_lock);
     void *b = pool_head[c];
     if (b) {
@@ -1376,7 +1487,7 @@ static void *pool_get(size_t n, unsigned *cls) {
         pool_bytes[c] -= (uint64_t)1 << c;
     }
     ReleaseSRWLockExclusive(&pool_lock);
-    return b ? b : malloc((size_t)1 << c);
+    return b ? b : hos_xmalloc((size_t)1 << c);
 }
 static void pool_put(void *b, unsigned cls) {
     if (!b) return;
@@ -1417,7 +1528,7 @@ static cmd_rec *cmd_adopt(nvn_cmd *o) {
     const uint32_t s = ncmd_free ? cmd_free[--ncmd_free] : cmd_next++;
     if ((s >> CMD_CHUNK_BITS) >= CMD_CHUNKS) die("too many command buffers");
     if (!cmd_chunks[s >> CMD_CHUNK_BITS]) {
-        cmd_rec *k = (cmd_rec *)calloc((size_t)1 << CMD_CHUNK_BITS, sizeof *k);
+        cmd_rec *k = (cmd_rec *)hos_xcalloc((size_t)1 << CMD_CHUNK_BITS, sizeof *k);   /* ((Triforce, OS-04) host_alloc.h) */
         if (!k) die("command buffer table");
         cmd_chunks[s >> CMD_CHUNK_BITS] = k;
     }
@@ -1452,7 +1563,7 @@ static void cmd_release(nvn_cmd *o) {   /* the object's slot and recording buffe
     memset(r, 0, sizeof *r);
     if (ncmd_free == cap_cmd_free) {
         cap_cmd_free = cap_cmd_free ? cap_cmd_free * 2 : 256;
-        cmd_free = (uint32_t *)realloc(cmd_free, cap_cmd_free * sizeof *cmd_free);
+        cmd_free = (uint32_t *)hos_xrealloc(cmd_free, cap_cmd_free * sizeof *cmd_free);   /* ((Triforce, OS-04) host_alloc.h) */
         if (!cmd_free) die("command buffer table");
     }
     cmd_free[ncmd_free++] = o->slot;
@@ -1560,8 +1671,8 @@ static size_t live_at(uint64_t h, size_t cap) { return (size_t)((h * 0x9E3779B97
 static void live_handle_add(uint64_t h) {   /* (copy_lock held exclusively) */
     if ((nlive + 1) * 2 > live_cap) {
         const size_t cap = live_cap ? live_cap * 2 : 65536;
-        uint64_t *t = (uint64_t *)calloc(cap, sizeof *t);
-        live_table *pub = (live_table *)malloc(sizeof *pub);
+        uint64_t *t = (uint64_t *)hos_xcalloc(cap, sizeof *t);   /* ((Triforce, OS-04) host_alloc.h) */
+        live_table *pub = (live_table *)hos_xmalloc(sizeof *pub);
         if (!t || !pub) die("recording handle set");
         for (size_t i = 0; i < live_cap; i++) {
             if (!live_handles[i]) continue;
@@ -1635,7 +1746,7 @@ static void free_dead_copies(void) {   /* (copy_lock held) */
 static void dead_copy_add(copy_prefix *p, uint64_t after) {   /* (copy_lock held) */
     if (ndead == cap_dead) {
         cap_dead = cap_dead ? cap_dead * 2 : 1024;
-        dead = (dead_copy *)realloc(dead, cap_dead * sizeof *dead);
+        dead = (dead_copy *)hos_xrealloc(dead, cap_dead * sizeof *dead);   /* ((Triforce, OS-04) host_alloc.h) */
         if (!dead) die("recording copies let go");
     }
     dead[ndead].p = p;
@@ -1682,10 +1793,13 @@ static void release_copies(uint64_t lo, uint64_t hi) {
    or calling a recording waited behind it */
 #define SWEEP_EVERY 1024u
 #define SWEEP_SLICE 2688u   /* (65536 / 2688 * 1024: every bucket once in ~25,000 recordings) */
-static void sweep_overwritten_copies(void) {   /* (copy_lock held) */
+/* ((Triforce, 11-22, the performance audit's THREAD-56, after Source A's) it returns how many it let go and logs nothing:
+   its line was written with copy_lock held exclusively, every thread recording or calling a recording waiting behind the
+   write. nvnCommandBufferEndRecording says it once the lock is released) */
+static size_t sweep_overwritten_copies(void) {   /* (copy_lock held) */
     static int off = -1;
     if (off < 0) off = getenv("HOS_NVN_NO_SWEEP") != NULL;
-    if (off || !rec_buckets) return;
+    if (off || !rec_buckets) return 0;
     free_dead_copies();
     const uint64_t after = rx_nvn_pushed() + held_count();
     size_t swept = 0;
@@ -1721,8 +1835,7 @@ static void sweep_overwritten_copies(void) {   /* (copy_lock held) */
             swept++;
         }
     }
-    static int logged;
-    if (swept && logged++ < 12) hos_log("nvn: %zu copies of recordings whose control memory was reused let go (%zu live)", swept, ncopies);
+    return swept;
 }
 NV(nvnCommandBufferAddControlMemory) {
     nvn_cmd *o = CB(P(0));
@@ -1815,12 +1928,28 @@ NV(nvnCommandBufferEndRecording) {
     ncopies++;
     live_handle_add((uint64_t)(uintptr_t)copy);
     static uint64_t made;
-    if (++made % SWEEP_EVERY == 0) sweep_overwritten_copies();
-    if (made % 50000 == 0)
-        hos_log("nvn: %llu recordings made, %zu live copies (%.1f MB), %zu texture copies; %lld command buffers' segments "
-                "(%.1f MB)", (unsigned long long)made, ncopies, copy_bytes / 1048576.0, npins, (long long)seg_count,
-                seg_bytes / 1048576.0);
+    /* ((Triforce, 11-22, the performance audit's THREAD-56, after Source A's) what the sweep's line and the 50,000-recording
+       line say is taken under the lock; the lines are written after it is released, with the virtual core given up for
+       when this thread makes the write itself (HOS_LOG_SYNC=1, or the log's queue full): a write that blocks then holds
+       neither the recordings' lock nor a core another game thread waits for) */
+    static int sweeps_said;
+    const size_t swept = ++made % SWEEP_EVERY == 0 ? sweep_overwritten_copies() : 0;
+    const int say_swept = swept && sweeps_said < 12 ? ++sweeps_said : 0;
+    const int say_made = made % 50000 == 0;
+    const uint64_t made_now = made;
+    const size_t live_now = ncopies, pins_now = npins;
     ReleaseSRWLockExclusive(&copy_lock);
+    if (say_swept || say_made) {
+        const int away = hos_vcore_away();
+        if (say_swept)
+            hos_log_at(HOS_LOG_DEBUG, "nvn: %zu copies of recordings whose control memory was reused let go (%zu live)", swept,
+                       live_now);
+        if (say_made)
+            hos_log("nvn: %llu recordings made, %zu live copies (%.1f MB), %zu texture copies; %lld command buffers' segments "
+                    "(%.1f MB)", (unsigned long long)made_now, live_now, copy_bytes / 1048576.0, pins_now, (long long)seg_count,
+                    seg_bytes / 1048576.0);
+        if (away) hos_vcore_back();
+    }
     if (watch_draw_cmd && watch_draw_cmd == (void *)o && nwatch_handles < 16) {
         watch_handles[nwatch_handles++] = (uint64_t)(uintptr_t)copy;
         watch_draw_cmd = NULL;
@@ -2315,7 +2444,7 @@ static int pin_same(const nvn_tex *a, const nvn_tex *b) {
 }
 static void pins_grow(void) {
     const size_t n = pin_slots ? pin_slots * 2 : (1u << 16);
-    nvn_tex **t = (nvn_tex **)calloc(n, sizeof *t);
+    nvn_tex **t = (nvn_tex **)hos_xcalloc(n, sizeof *t);   /* ((Triforce, OS-04) host_alloc.h) */
     if (!t) die("texture copies table (%zu slots)", n);
     for (size_t i = 0; i < pin_slots; i++)
         if (pins[i]) {
@@ -2630,6 +2759,8 @@ static const nvn_tex *win_tex(const nvn_win *o, int i) {
 }
 void hos_vi_native_acquire(int active);
 void hos_vi_native_presented(void);
+int hos_vi_present_trace_enabled(void);              /* ((Triforce) HOS_PRESENT_TRACE: nn_vi.c present_trace */
+void hos_vi_present_phases(const int64_t phases[4]);   /* (and the present's phases for its row) */
 NV(nvnWindowBuilderSetDefaults) {
     nvn_win_builder *b = WB(P(0));
     void *dev = b->dev;
@@ -2720,22 +2851,36 @@ NV(nvnQueuePresentTexture) {
     nvn_win *o = (nvn_win *)P(1);
     const int i = I(2);
     if (i < 0 || i >= o->ntex) die("present of window texture %d", i);
+    HOS_CHAIN(HOS_CHAIN_PRESENT, (uint64_t)i);   /* ((Triforce) HOS_CHAIN: a present, scripts/chain.py's frame ends) */
     present_thread = hos_self();   /* (HOS_NVN_HOLD=2: the presenting thread, whose submits are not held) */
+    const int trace = hos_vi_present_trace_enabled();   /* ((Triforce) HOS_PRESENT_TRACE's phases: nn_vi.c present_trace) */
+    int64_t phases[4] = {0};
+    if (trace) phases[0] = hos_now_ns();
     held_flush_why(HF_PRESENT);   /* (a present flushes the queue) */
     {
         const int away = hos_vcore_away();
         const int ft = hos_ft_on();
         if (ft) hos_log("ft %.3f present> (lr %#llx)", hos_ft_ms(), (unsigned long long)c->x[30]);
+        if (trace) phases[1] = hos_now_ns();
         rx_nvn_present(win_tex(o, i), o->crop);
+        if (trace) phases[2] = hos_now_ns();
         if (ft) hos_log("ft %.3f present<", hos_ft_ms());
         if (away) hos_vcore_back();
+        if (trace) phases[3] = hos_now_ns();
     }
     o->presents++;
     extern volatile LONG64 hos_present_count;   /* display.c */
     InterlockedIncrement64(&hos_present_count);
+    if (trace) hos_vi_present_phases(phases);
     hos_vi_native_presented();
+    /* ((Triforce, 11-22, the performance audit's OS-51) the host's part of a frame as long as the stall line's: mkw_glue.c) */
+    { void hos_stall_host_presented(void); hos_stall_host_presented(); }
     void hos_mod_cheats_frame(void);   /* (Triforce) mod_cheats.c: the mods' cheat files, once a game frame; nothing without one */
     hos_mod_cheats_frame();
+    void hos_save_files_frame(void);
+    hos_save_files_frame();   /* ((Triforce) host/save_files.c: the title's file select; nothing while it is off) */
+    void hos_achievements_frame(void);
+    hos_achievements_frame();   /* ((Triforce) host/achievements.c: its lists read and named to the menu; nothing while it is off) */
 }
 
 /* ---- NVN2 (mkw-recomp): what the Switch 2's NVN adds, as MKW uses it ---- */
@@ -2943,6 +3088,8 @@ static const nvn_impl impls[] = {
     {"nvnDeviceInstallDebugCallback", n_nvnDeviceInstallDebugCallback},
     {"nvnDeviceSetWindowOriginMode", n_nvnDeviceSetWindowOriginMode},
     {"nvnDeviceSetDepthMode", n_nvnDeviceSetDepthMode},
+    {"nvnDeviceGetWindowOriginMode", n_nvnDeviceGetWindowOriginMode},
+    {"nvnDeviceGetDepthMode", n_nvnDeviceGetDepthMode},
     {"nvnDeviceFinalizeCommandHandle", n_nvnDeviceFinalizeCommandHandle},
     {"nvnDeviceGetCurrentTimestampInNanoseconds", n_nvnDeviceGetCurrentTimestampInNanoseconds},
     {"nvnDeviceGetTimestampInNanoseconds", n_nvnDeviceGetTimestampInNanoseconds},
@@ -3439,6 +3586,6 @@ void nvn2_dispatch(Ctx *c, const char *name, void **cache) {
 
 /* nvnBootstrapLoader(char const* name) -> the proc */
 HLE(nvnBootstrapLoader) {
-    const char *name = ARG(0) ? (const char *)GP(ARG(0)) : "";
-    RET(nvn_native_proc(name));
+    char name[256];
+    RET(nvn_native_proc(guest_name(ARG(0), name, sizeof name)));
 }

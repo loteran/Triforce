@@ -78,13 +78,24 @@ cp -a third_party/imgui third_party/fonts "$T/third_party/"
 # (vk_ffx3.cpp, vk_ffx_fg.cpp: every build) and fsr_flags (vk_fsr4.cpp: FSR 4 ticked). Missing, DLSS's build stopped after 77 minutes on 'ffx_api.h' not found.
 # scripts/linux/check_player_build.sh compiles the back end from this tree, so the next one is found in CI)
 cp -a third_party/ffx_api_114 third_party/fidelityfx "$T/third_party/"
+# ((Triforce) the ReShade presets' FX compiler and PNG decoder, compiled into the renderer: nx2/reshade_fx.py)
+cp -a third_party/reshade_fx third_party/stb_image "$T/third_party/"
+# ((Triforce, 11-24) RenHDrum' C header, host/rumble_renhdrum.c includes it)
+mkdir -p "$T/third_party/renhdrum"
+cp -a third_party/renhdrum/include third_party/renhdrum/LICENSE-MIT third_party/renhdrum/LICENSE-APACHE third_party/renhdrum/NOTICE third_party/renhdrum/PROVENANCE.md "$T/third_party/renhdrum/"
+# ((Triforce, 11-29) and the library, renhdrum.so, built here from that source with the pinned Rust (scripts/renhdrum.py,
+# linked by this system's cc against the C library the image is for): nx2/build.py copies it beside the player's game.
+# Up to v0.8.5.2 no image carried it and no Linux player had RenHDrum's haptics. RENHDRUM=0 builds the image without it)
+if [ "${RENHDRUM:-1}" != "0" ]; then
+    "$PY" -I scripts/renhdrum.py build --target linux --cache "$B/renhdrum-rust" --out "$T/third_party/renhdrum/renhdrum.so"
+fi
 mkdir -p "$T/third_party/zbic" "$T/third_party/a64-kit"
 cp -a third_party/zbic/zbic.so third_party/zbic/LICENSE third_party/zbic/PROVENANCE.md "$T/third_party/zbic/"
 cp -a third_party/a64-kit/* "$T/third_party/a64-kit/"
 rm -f "$T/third_party/a64-kit/tools/lld-link.exe"
 if [ -d work ]; then
     mkdir -p "$T/work/image"
-    for f in hot_funcs.txt hot_order.txt hookshot_pieces.prof pipeline_states.bin; do [ -f "work/$f" ] && cp "work/$f" "$T/work/"; done
+    for f in hot_funcs.txt hot_order.txt hookshot_pieces.prof triforce_vk.profdata pipeline_states.bin; do [ -f "work/$f" ] && cp "work/$f" "$T/work/"; done
     [ -f work/image/chunks.txt ] && cp work/image/chunks.txt "$T/work/image/"
 fi
 find "$T" -name __pycache__ -prune -exec rm -rf {} +
@@ -132,6 +143,14 @@ cp third_party/ffx_api_114/LICENSE.txt "$T/licenses/ffx_api_114/"
 cp third_party/fidelityfx/LICENSE.md "$T/licenses/fidelityfx_fsr4/"
 mkdir -p "$T/licenses/fidelityfx"
 cp third_party/fidelityfx/LICENSE.md "$T/licenses/fidelityfx/"
+# ((Triforce, 11-24) AMD's FidelityFX SDK's shaders, compiled into gpu/vk/shaders' FSR 3.1 headers that every build has:
+# scripts/fsr3_shaders.py)
+mkdir -p "$T/licenses/fidelityfx-sdk"
+cp third_party/fidelityfx-sdk/LICENSE.txt third_party/fidelityfx-sdk/PROVENANCE.md "$T/licenses/fidelityfx-sdk/"
+# ((Triforce) the ReShade presets: ReShade's FX compiler (BSD-3-Clause) and stb_image's PNG decoder (MIT), nx2/reshade_fx.py)
+mkdir -p "$T/licenses/reshade_fx" "$T/licenses/stb_image"
+cp third_party/reshade_fx/LICENSE.md third_party/reshade_fx/PROVENANCE.md "$T/licenses/reshade_fx/"
+cp third_party/stb_image/LICENSE third_party/stb_image/PROVENANCE.md "$T/licenses/stb_image/"
 # ---- end of the licences ----
 
 # the sysroot: this system's C library (headers, start files, the libraries to link against) and GCC's runtime pieces

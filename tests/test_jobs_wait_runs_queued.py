@@ -38,10 +38,10 @@ inline void ub_thread_off() {}
 def check_source():
     """The pipeline and translation jobs a draw waits for are pushed with their flags, and jobs_wait still looks for them in the queue"""
     draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
-    if "}, false, &e->ready);" not in draw:
+    if "}, false, &e->ready," not in draw:
         raise SystemExit("graphics_pipeline's build job is pushed without its ready flag")
     shader = (ROOT / "gpu/vk/vk_shader.cpp").read_text(encoding="utf-8")
-    if shader.count("&raw->ready);") < 2:
+    if shader.count("&raw->ready,") < 2:
         raise SystemExit("a graphics or mesh translation job is pushed without its ready flag")
     jobs = (ROOT / "gpu/vk/vk_jobs.cpp").read_text(encoding="utf-8")
     wait = jobs[jobs.index("void jobs_wait("):]
@@ -57,7 +57,7 @@ def main():
     check_source()
     with tempfile.TemporaryDirectory(prefix="jobs-wait-") as tmp:
         tmp = Path(tmp)
-        for name in ("vk_jobs.cpp", "vk_jobs.h"):
+        for name in ("vk_jobs.cpp", "vk_jobs.h", "cpu_count.h"):   # ((Triforce, 11-22, OS-49) vk_jobs.cpp counts by cpu_count.h
             shutil.copy(ROOT / "gpu/vk" / name, tmp / name)
         (tmp / "vk_internal.h").write_text(STUB_INTERNAL, encoding="utf-8")
         (tmp / "vk_draw.h").write_text(STUB_DRAW, encoding="utf-8")

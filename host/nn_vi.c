@@ -5,6 +5,9 @@
 #include "pace_wait.h"   /* ((Triforce) the acquire's wait to the frame's time: pace_sleep) */
 #include "step_steady.h"   /* ((Triforce) HOS_STEP_STEADY=1: realtime_step) */
 #include "pace_steady.h"   /* ((Triforce) the Steady frame rate row: steady_period) */
+#include "movie_pace.h"   /* ((Triforce, 11-22, PRESENT-30) paced at 240 while a movie plays at the 60 cap) */
+#include "n64_pace.h"     /* ((Triforce, 11-22, N64 Classic) paced at its frame rate: n64_pace_decide, pace_fps */
+#include "res_follow.h"   /* ((Triforce, 11-26) the Render resolution's scale as the menu applies it: realtime_step */
 #include "../gpu/vk/vk_api.h"   /* (HOS_OPT_HDR_*: the Insert menu's HDR, answered by the renderer) */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -21,6 +24,43 @@ static volatile LONG nvsync;
 static HANDLE vsync_thread;
 
 static int fps_max(void);   /* (below: HOS_FPS_MAX) */
+/* ((Triforce) 11-24) The ticker's wait. hos_sleep_ns under a millisecond yields in a loop until the time (hos_thread.c
+   sleep_for, where the host's own short sleeps yield), so a ticker with a period of a millisecond or less (a frame rate
+   cap of 1000) kept a processor busy. HOS_VSYNC_TIMER=1: it waits on a thread-local high-resolution waitable timer
+   instead, as sleep_for does for a millisecond and more; where the timer cannot be made, hos_sleep_ns. Off unless set:
+   the timer wakes about half a millisecond late, and the game's frame limiter waits for this event, so it is for a run
+   in the game to say what it does to the frames' pacing first */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   /* (older Windows SDKs lack it: Windows 10 1803 and later take it) */
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static void vsync_wait_ns(int64_t ns) {
+    static _Thread_local HANDLE timer;
+    static _Thread_local int tried;
+    if (!tried) {
+        tried = 1;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) hos_log("vi: the vsync ticker has no high-resolution timer: it waits by yielding");
+    }
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(ns / 100 > 0 ? ns / 100 : 1);   /* relative, 100 ns units */
+        if (SetWaitableTimerEx(timer, &due, 0, NULL, NULL, NULL, 0)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    hos_sleep_ns(ns);
+}
+static void vsync_sleep(int64_t ns) {
+    static int timer = -1;   /* (read once: only the ticker calls this) */
+    if (timer < 0) {
+        const char *e = getenv("HOS_VSYNC_TIMER");
+        timer = e && atoi(e) != 0;
+        if (timer) hos_log("vi: the vsync ticker waits on a high-resolution timer (HOS_VSYNC_TIMER)");
+    }
+    if (timer) vsync_wait_ns(ns);
+    else hos_sleep_ns(ns);
+}
 static DWORD WINAPI vsync_main(void *p) {
     (void)p;
     int64_t next = hos_now_ns() + 1000000000LL / fps_max();
@@ -28,7 +68,7 @@ static DWORD WINAPI vsync_main(void *p) {
         /* (asked each time: with the cap on Monitor's rate it is 60 until the renderer says the display's, fps_max) */
         const int64_t period = 1000000000LL / fps_max();
         const int64_t now = hos_now_ns();
-        if (next > now) hos_sleep_ns(next - now);
+        if (next > now) vsync_sleep(next - now);
         next += period;
         if (next < hos_now_ns()) next = hos_now_ns() + period;   /* (fell behind: no burst of vsyncs) */
         for (LONG i = 0; i < nvsync; i++) hos_system_event_signal(vsync_events[i]);
@@ -123,19 +163,39 @@ static volatile LONG64 presents;
    as when a PC cannot hold 60: the game keeps its speed) */
 /* (Triforce, after NX2navi's fps_limit = display: 6, Monitor's rate, is the refresh rate of the display the window is on. display:
    what the renderer says of it (HOS_OPT_DISPLAY_CAP: rounded, 30 to 240), 0 when the rate cannot be read (60 then), under 0
-   while there is no renderer to ask: the answer is then 0, not settled yet. NX2navi's "unlimited" is not offered: the time step
-   here (realtime_step) stops at 1/240 s, and past it the game would run faster than the clock) */
+   while there is no renderer to ask: the answer is then 0, not settled yet) */
+/* (Triforce) 7, Uncapped: a cap of FPS_UNCAPPED, the pacing's 1 ms, so the frames come as fast as the PC makes them (a display
+   that waits for its refresh, VSync On or Every refresh, still holds them to its rate). The game keeps real time: the time step's
+   floor (realtime_step) is 1 / max(240, cap), so a frame shorter than a 240th is no longer stepped a 240th (the game ran fast
+   there). HOS_FPS_MAX takes 61 to 1000 the same way */
 static int fps_cap_of(int row, const char *env, int display) {
+    enum { FPS_UNCAPPED = 1000 };   /* (gpu/vk/fps_cap.h kUncappedFps) */
     static const int caps[] = {60, 90, 120, 144, 165, 240}, low[] = {45, 40, 30};
-    int want = env ? atoi(env) : row >= 0 && row < 6 ? caps[row] : row < 0 && row >= -3 ? low[-row - 1] : 60;
+    int want = env ? atoi(env) : row >= 0 && row < 6 ? caps[row] : row < 0 && row >= -3 ? low[-row - 1] : row == 7 ? FPS_UNCAPPED : 60;
     if (!env && row == 6) {
         if (display < 0) return 0;
         want = display < 1 ? 60 : display < 30 ? 30 : display > 240 ? 240 : display;
     }
-    return want > 60 ? (want > 240 ? 240 : want) : want >= 20 && want < 60 ? want : 60;
+    return want > 60 ? (want > FPS_UNCAPPED ? FPS_UNCAPPED : want) : want >= 20 && want < 60 ? want : 60;
 }
+/* ((Triforce) The Frame rate cap row as the menu has it now, once a present (fps_row_refresh): fps_max takes a change in play,
+   from the next present on; -100 before the renderer answers. HOS_FPS_MAX holds the cap for the run */
+static volatile int fps_row_asked = -100;
 static int fps_max(void) {
+    enum { FPS_UNCAPPED = 1000 };
     static int v = -1;
+    static int taken = -100;   /* ((Triforce) the row the cap is made from now) */
+    if (v > 0 && fps_row_asked != -100 && fps_row_asked != taken && !getenv("HOS_FPS_MAX")) {
+        /* ((Triforce) the row changed in play: its cap from the next present (one thread makes it, the others keep the last)) */
+        const int row = fps_row_asked, was = taken;
+        if (__atomic_compare_exchange_n(&taken, &(int){was}, row, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && was != -100) {
+            int rx_option(int id, int otherwise);
+            const int display = row == 6 ? rx_option(HOS_OPT_DISPLAY_CAP, 0) : 0;
+            const int cap = fps_cap_of(row, NULL, display);
+            __atomic_store_n(&v, cap > 0 ? cap : 60, __ATOMIC_RELEASE);
+            hos_log("vi: frame rate cap %d (the menu's row, in play)", v);
+        }
+    }
     if (v < 0) {
         /* (the options file once: with Monitor's rate this is asked again until the renderer is up. Until then the cap is 60 and
            nothing is settled; the game presents nothing before the renderer is up (hos_renderer_wait), so the pacing, the game's
@@ -151,9 +211,11 @@ static int fps_max(void) {
         const int cap = fps_cap_of(row, e, display);
         if (!cap) return 60;
         v = cap;
+        __atomic_store_n(&taken, row, __ATOMIC_RELEASE);   /* ((Triforce) the row the cap is made from, for a change in play) */
         if (monitor && display > 0) hos_log("vi: frame rate cap: the monitor's rate, %d", v);
         if (monitor && display <= 0) hos_log("vi: frame rate cap: the monitor's rate is not known: %d", v);
-        if (v > 60) hos_log("vi: frame rate cap %d: pacing, the game's limiter and its time step follow it", v);
+        if (v == FPS_UNCAPPED) hos_log("vi: frame rate uncapped: pacing, the game's limiter and its time step follow the frames");
+        else if (v > 60) hos_log("vi: frame rate cap %d: pacing, the game's limiter and its time step follow it", v);
         if (v < 60) hos_log("vi: frame rate cap %d: pacing follows it, the game keeps real time", v);
     }
     return v;
@@ -286,6 +348,75 @@ void hos_vi_native_acquire(int active) {
     const int64_t now = hos_now_ns();
     if (until > now) pace_sleep(until, now);
 }
+/* ((Triforce, 11-22, the performance audit's PRESENT-30, after Source A's) While a movie plays at a cap of exactly 60 the
+   frames are paced by 240, and the game's limiter and its time step follow as at a cap of 240 (movie_pace.h): the movie
+   player takes one picture an update at most, so at 60 every late frame was a picture the decoder then skipped. Decided
+   once a present (movie_pace_decide, from hos_vi_native_presented); pace_fps is what the pacing and realtime_step go by,
+   fps_max stays the cap itself, which the Steady row, the present interval and the other limiters' hand-off read.
+   Not with the Steady frame rate row on. HOS_MOVIE_PACE=0: the cap kept through movies, as before */
+static int movie_raise;
+/* ((Triforce, 11-22, N64 Classic, step 7) the rate it paces the frames at, 0 none (n64_pace.h): n64_pace_decide, once a
+   present with the movie's decision, so a movie gives way to nothing and the cap stays the cap */
+static int n64_rate;
+static int pace_fps(void) {
+    return n64_pace_fps(n64_rate, movie_pace_fps(movie_raise, fps_max()));
+}
+static void n64_pace_decide(void);   /* (below) */
+/* ((Triforce, 11-26) The Frame pacing row's Steady frame rate, PACE_STEADY_*: HOS_FPS_STEADY, else the row as it is now
+   (gpu/vk/vk_menu.cpp menu_steady_row, HOS_OPT_STEADY_ROW: each present, so a change is taken at once; it was the options
+   file's at the start, and a change took a restart), else, until the renderer answers, the options file's */
+static int steady_mode(void) {
+    static int env = -2, file = -2;
+    int rx_option(int id, int otherwise);
+    if (env == -2) {
+        const char *e = getenv("HOS_FPS_STEADY");
+        env = e && *e ? atoi(e) : -1;
+    }
+    int v = env >= 0 ? env : rx_option(HOS_OPT_STEADY_ROW, -1);
+    if (v < 0) {
+        if (file == -2) file = hos_ini_option("steady_frame_rate", PACE_STEADY_OFF);
+        v = file;
+    }
+    return v < PACE_STEADY_OFF || v > PACE_STEADY_REFRESH ? PACE_STEADY_OFF : v;
+}
+static void movie_pace_decide(void) {
+    static int on = -1, steady = -1;
+    static long long raised;
+    if (on < 0) {
+        on = !(getenv("HOS_MOVIE_PACE") && *getenv("HOS_MOVIE_PACE") && atoi(getenv("HOS_MOVIE_PACE")) == 0);
+        /* ((Triforce) off for a run that records or plays an input recording from its start (host/input_movie.c), whose
+           frames are the game clock's at the 60 cap: a movie's pacing at 240 moves the game's step, and its frames with it) */
+        const char *rec = getenv("HOS_INPUT_RECORD"), *play = getenv("HOS_INPUT_PLAY");
+        if (on && ((rec && *rec) || (play && *play))) {
+            on = 0;
+            hos_log("vi: no movie pacing in a run that records or plays an input recording (HOS_INPUT_RECORD, HOS_INPUT_PLAY)");
+        }
+    }
+    steady = steady_mode();   /* (the Steady frame rate row, read as steady_period reads it: ((Triforce, 11-26)) each present) */
+    const int raise = movie_pace_raise(on, fps_max(), steady != PACE_STEADY_OFF, movie_plays());
+    if (raise && !movie_raise)
+        hos_log("vi: a movie plays at the 60 cap: frames paced at %d while it does (HOS_MOVIE_PACE=0: the cap kept)", MOVIE_PACE_FPS);
+    if (!raise && movie_raise) hos_log("vi: the movie is over: frames paced at the 60 cap again, after %lld at %d", raised, MOVIE_PACE_FPS), raised = 0;
+    if (raise) raised++;
+    movie_raise = raise;
+    n64_pace_decide();   /* ((Triforce, N64 Classic, step 7) its rate, beside the movie's */
+}
+/* ((Triforce, 11-22, N64 Classic, step 7) The rate the renderer asks for (HOS_OPT_N64_FPS: Faithful's 20, or the Remembered
+   page's row; 0 none), taken where n64_pace.h takes it: under the cap, 15 and up, none while a movie plays. HOS_N64_PACE=0:
+   never. Each change said once */
+static void n64_pace_decide(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = n64_pace_on(getenv("HOS_N64_PACE"));
+        if (!on) hos_log("vi: HOS_N64_PACE=0: N64 Classic's frame rate is not taken, the cap's is");
+    }
+    int rx_option(int id, int otherwise);
+    const int was = n64_rate;
+    n64_rate = n64_pace_rate(on, on ? rx_option(HOS_OPT_N64_FPS, 0) : 0, movie_plays(), fps_max());
+    if (n64_rate != was)
+        hos_log(n64_rate ? "vi: N64 Classic: frames paced at %d (the cap %d)" : "vi: N64 Classic: frames paced at the cap again (%d, the cap %d)",
+                n64_rate ? n64_rate : fps_max(), fps_max());
+}
 /* (mkw-recomp) MKW's frame pacer (0x806bcbb0, x19 when it sets the interval: nvn_native.c): its measured frame time
    (+0x128, ticks), its running excess (+0x218) and interval (+0x214), logged with the frame rate */
 volatile uint64_t hos_mkw_pacer;
@@ -371,15 +502,36 @@ static float text_scale(const char *env, int menu) {
 volatile uint64_t hos_step_probe = 0;   /* (f_80706be0's object, set by the lifted code when the frame-time hook is in this build; its
                                             +0xd58 is the game clock in 1/60 s: nx2/oot_patches.py) */
 volatile uint32_t hos_frame_seconds_bits = 0;   /* (the frame's seconds as a float's bits for that hook, 0: the game's own step) */
+/* ((Triforce, 11-30) The rate the game steps by now (the graphics module's +0x2c8, realtime_step's), for hos_movie_frames below
+   60: the rate under 60 (the step 60 / rate), 0 at 60 or when it is not known. Said once in the log when a movie counts by it) */
+static int movie_game_rate(void) {
+    const uint64_t mod = hos_gfx_module;
+    if (!mod) return 0;
+    const int rate = __atomic_load_n((const int *)GP(mod + 0x2c8), __ATOMIC_RELAXED);
+    if (rate < 15 || rate >= 60) return 0;
+    static volatile LONG said;
+    if (!InterlockedExchange(&said, 1))
+        hos_log("video: a movie's count of 60ths below 60 fps: %.3f an update at the game's rate %d (HOS_FPS_MOVIE=0: 1, as shipped)",
+                60.0 / rate, rate);
+    return rate;
+}
 /* A movie's frame count while the frames' time is given (a Frame rate cap above 60): how many 60ths of a second this update of
    that movie player is worth, the rest carried to its next one, so the count the cutscene's cues are placed by keeps the clock
-   as the movie's picture does (issue 1742: the narration ran ahead above 60 fps). 1, the game's own step, otherwise, and with
-   HOS_FPS_MOVIE=0 (for comparisons). Called by the lifted f_83b7c710 (nx2/oot_patches.py). */
+   as the movie's picture does (issue 1742: the narration ran ahead above 60 fps). 1, the game's own step, at 60 fps, and with
+   HOS_FPS_MOVIE=0 (for comparisons). Called by the lifted f_83b7c710 (nx2/oot_patches.py), once a frame.
+   ((Triforce, 11-30) Below 60 fps too, by the game's step (60 / its rate, movie_game_rate): the count grew by 1 a frame, half
+   the movie's 60ths at 30 fps, while the picture keeps the clock (nn_video.c skips the pictures behind it). The ending's second
+   staff roll (Dm_StaffCredit_0005, a timeline of 7343 frames on the movie of 7343 pictures) places its UI by that count: "Presented
+   by Nintendo" in at 3326, out at 3892, the staff roll's end screen opened at 6260. At 30 fps the movie ended with the count near
+   3672: the text stayed, the end screen was never opened, and Dm_StaffCredit_0007's EventWaitInputTheEndNext waits for input on
+   that screen, which it never finds: the game stood on the 3D behind the text for good, the "The End" screen never came (5+
+   players, all of them under 60 fps; the lab: at 30 the same, at 60 the end screen and the title). */
 uint32_t hos_movie_frames(uint64_t player) {
     enum { PLACES = 16 };
     movie_seen();   /* (Triforce: a movie plays, for the frame pacing: pace_handed) */
     const uint32_t bits = __atomic_load_n(&hos_frame_seconds_bits, __ATOMIC_RELAXED);   /* (realtime_step writes it at each present) */
-    if (!bits) return 1;
+    const int rate = bits ? 0 : movie_game_rate();   /* ((Triforce) below 60: the game's step) */
+    if (!bits && !rate) return 1;
     static SRWLOCK lock = SRWLOCK_INIT;
     static int timed = -1;   /* (these four under the lock) */
     static struct { uint64_t player, used; double part; } carry[PLACES];
@@ -407,23 +559,94 @@ uint32_t hos_movie_frames(uint64_t player) {
             carry[i].player = player, carry[i].part = x / 4294967296.0;
         }
         carry[i].used = ++calls;
-        carry[i].part += (double)secs * 60.0;
+        carry[i].part += bits ? (double)secs * 60.0 : 60.0 / rate;
         n = (uint32_t)carry[i].part;
         carry[i].part -= n;
     }
     ReleaseSRWLockExclusive(&lock);
     return n;
 }
+/* (Triforce) Whether the carries below keep the fractions of the game's step per counter: while the frames' own time is the step
+   (a cap above 60), and at a cap of 60 or under while the rate the game was given (+0x2c8, realtime_step's) makes a step 60 / rate
+   that is not a whole frame (HOS_FRAME_CARRY, on unless =0). 46 fps steps 1.30, and the game's cuts counted 46 whole frames a
+   second, not 60: the time of day, the water's ripples, the floor web and the Scarecrow's Song ran at 77 % (a cap of 45: every
+   frame, at 75 %). A rate of 60, 30, 20 or 15 (steps 1, 2, 3, 4), Per frame's 60, and a cap above 60 without the frames' time
+   (HOS_FPS_STEP=0) are cut as the game cuts them, as before. The rate is read where the game reads it, so the decision follows
+   the step the game makes from it. step_pace: what realtime_step last paced by (pace_fps), 0 before its first */
+static volatile int step_pace;
+static int carry_fractions(void) {
+    if (__atomic_load_n(&hos_frame_seconds_bits, __ATOMIC_RELAXED) != 0) return 1;
+    static int on = -1;   /* (read by the game's threads) */
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("HOS_FRAME_CARRY");
+        v = !(e && *e && atoi(e) == 0);
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    const uint64_t mod = hos_gfx_module;
+    const int pace = __atomic_load_n(&step_pace, __ATOMIC_RELAXED);
+    if (!v || !mod || !pace || pace > 60) return 0;
+    const int rate = __atomic_load_n((const int *)GP(mod + 0x2c8), __ATOMIC_RELAXED);
+    return rate >= 15 && rate <= 60 && 60 % rate != 0;
+}
+/* (host/oot_high_fps.c: the same decision for its fixed steps and the ocarina recorder's clock) */
+int hos_frame_carry(void) { return carry_fractions(); }
 /* (nx2/oot_patches.py patch_whole_frames) the whole frames a game counter at `at` takes for an amount of the frame step (its
    float's bits): with the frames' own time as the step, their fractions carried per counter; else cut as the game cuts it */
 #include "frame_whole.h"
 static FrameWhole frame_whole_state;
 static SRWLOCK frame_whole_lock = SRWLOCK_INIT;   /* (the game's update threads) */
+/* (HOS_FPS_LOG, every 3000 calls: the whole frames the counters took against the step they were handed, 1.000 while their
+   fractions are kept, under 1 while they are cut: (int)(2 * 1.30) / 2.6 = 0.77 for the time of day at 46 fps. Under the lock) */
+static void whole_seen(uint32_t amount_bits, uint32_t times, uint32_t whole, int carry) {
+    static int log_on = -1;
+    static double asked;
+    static uint64_t given, calls;
+    if (log_on < 0) log_on = getenv("HOS_FPS_LOG") != NULL;
+    float amount;
+    memcpy(&amount, &amount_bits, 4);
+    if (!log_on || !(amount > 0.0f) || amount >= 2147483648.0f) return;
+    asked += (double)amount * times, given += whole;
+    if (++calls % 3000) return;
+    hos_log("vi: whole-frame counters took %llu whole frames for %.1f of the step (%.3f), fractions %s", (unsigned long long)given,
+            asked, given / asked, carry ? "kept" : "cut");
+    asked = 0, given = 0;
+}
 uint32_t hos_frame_whole(uint64_t at, uint32_t amount_bits) {
     AcquireSRWLockExclusive(&frame_whole_lock);
-    const uint32_t whole = frame_whole(&frame_whole_state, at, amount_bits, __atomic_load_n(&hos_frame_seconds_bits, __ATOMIC_RELAXED) != 0);
+    const int carry = carry_fractions();
+    const uint32_t whole = frame_whole(&frame_whole_state, at, amount_bits, carry);
+    whole_seen(amount_bits, 1, whole, carry);
     ReleaseSRWLockExclusive(&frame_whole_lock);
     return whole;
+}
+/* (the same for a counter that runs `times` substeps a frame: the whole substeps, so a frame above 60 fps runs some of them
+   instead of all or none) */
+uint32_t hos_frame_whole_times(uint64_t at, uint32_t amount_bits, uint32_t times) {
+    AcquireSRWLockExclusive(&frame_whole_lock);
+    const int carry = carry_fractions();
+    const uint32_t whole = frame_whole_times(&frame_whole_state, at, amount_bits, times, carry);
+    whole_seen(amount_bits, times, whole, carry);
+    ReleaseSRWLockExclusive(&frame_whole_lock);
+    return whole;
+}
+/* (nx2/oot_patches.py patch_loop_steps, patch_loop_pose) the step of an animation entry's clock, and the time a skeleton is drawn at,
+   for a loop of one frame or less while the frames' own time is the step: whole frames, and the loop's start (host/loop_step.h:
+   the frozen Zoras twitched above a 60 cap), and at a cap of 60 while the step is not a whole frame (carry_fractions).
+   Anything else, and a whole step, as the game has it. */
+#include "loop_step.h"
+static LoopStep loop_step_state;
+static SRWLOCK loop_step_lock = SRWLOCK_INIT;   /* (the game's update threads) */
+uint32_t hos_loop_step(uint64_t at, uint32_t step_bits, uint32_t start_bits, uint32_t end_bits) {
+    const int timed = carry_fractions();
+    if (!timed || !loop_is_pose(start_bits, end_bits)) return step_bits;   /* (most entries: no lock) */
+    AcquireSRWLockExclusive(&loop_step_lock);
+    const uint32_t whole = loop_step(&loop_step_state, at, step_bits, start_bits, end_bits, timed);
+    ReleaseSRWLockExclusive(&loop_step_lock);
+    return whole;
+}
+uint32_t hos_loop_pose(uint32_t time_bits, uint32_t start_bits, uint32_t end_bits) {
+    return loop_pose(time_bits, start_bits, end_bits, carry_fractions());
 }
 volatile uint64_t hos_res_module = 0;   /* (f_831f3200's object, whose +0xe5c is the 3D's scale: nx2/oot_patches.py) */
 /* Quantize the time step to the engine's integer nominal rate. Keep debt from a short frame even when the minimum
@@ -443,6 +666,9 @@ static int realtime_rate(double ratio, int maximum, double *carry) {
 }
 static void realtime_step(int64_t now) {
     int rx_option(int id, int otherwise);
+    /* ((Triforce, 11-26) the menu's Render resolution Auto as applied: 1 Auto (the game's dynamic path), 0 a fixed scale, -1
+       before the renderer answers */
+    static int res_dyn = -1;
     /* (Resolution 100% from the start once came out black (the dynamic block's fields unset), so the dynamic path ran 30
        frames first. Those frames left the 3D at the controller's size, 60% of 1440p (1536x864, then the game's network to
        2048x1152), whatever the fixed scale said. 11-08: from the first frame, as EvilOOT's Max Resolution patch, the 3D
@@ -457,12 +683,17 @@ static void realtime_step(int64_t now) {
         frame++;
         const int pulsed = pulse >= 0 && frame >= pulse && frame < pulse + 240;
         if (pulse >= 0 && (frame == pulse || frame == pulse + 240)) hos_log("vi: resolution pulse: %s at frame %lld", pulsed ? "Auto" : "back to fixed", frame);
-        /* (the menu's Resolution is read once, at the start: switching to Auto in game ran the dynamic path, whose size the
+        /* (the menu's Resolution was read once, at the start: switching to Auto in game ran the dynamic path, whose size the
            game keeps elsewhere, and 100% after it stayed at that size; putting the resolution object back did not undo it.
-           Read when the renderer answers: before, rx_option gives its fallback) */
-        static int dyn_at_start = -1;
-        if (dyn_at_start < 0) dyn_at_start = rx_option(2, -1);
-        hos_fixed_resolution = !pulsed && dyn_at_start == 0 && hos_dynres_runs >= from;
+           ((Triforce, 11-26) Each present now, as the menu applies it (gpu/vk/vk_menu.cpp menu_apply): the fixed path asks the
+           game for its recompute while the 3D's scale is not the chosen one (nx2/oot_patches.py APPLY_NEW), and that undoes
+           the dynamic path's size too. Before the renderer answers, rx_option gives its fallback: the last answer stays) */
+        const int asked = rx_option(2, -1);
+        if (asked >= 0 && asked != res_dyn) {
+            if (res_dyn >= 0) hos_log("vi: resolution: %s from frame %lld (the menu's Apply)", asked ? "Auto, the game's dynamic path," : "fixed", frame);
+            res_dyn = asked;
+        }
+        hos_fixed_resolution = !pulsed && res_dyn == 0 && hos_dynres_runs >= from;
     }
     {   /* (Evil Hookshot, HOS_RES_LOG=1: the resolution switch's state every 600 frames) */
         static int on = -1;
@@ -478,13 +709,35 @@ static void realtime_step(int64_t now) {
         if (!looked) looked = 1, env = getenv("HOS_TEXT_SPEED");
         hos_text_scale = text_scale(env, rx_option(5, 0));
     }
-    {   /* (the Insert menu's Resolution: the fixed path's scale in 1/10000, read once at the start as the mode above;
-           HOS_RES_SCALE below stays over it) */
-        static int scale = -1;
-        if (scale < 0) scale = rx_option(3, -1);
-        if (scale > 0 && !getenv("HOS_RES_SCALE")) {
-            const float v = scale / 10000.0f;
-            memcpy((void *)&hos_fixed_scale_bits, &v, 4);
+    {   /* ((Triforce, 11-25) Evil HD: its render distance, host/evil_hd.c */
+        void hos_evil_hd_tick(int row);
+        hos_evil_hd_tick(rx_option(HOS_OPT_EVIL_HD, 0));
+    }
+    {   /* (the Insert menu's Resolution: the fixed path's scale in 1/10000, ((Triforce, 11-26)) each present as the mode above,
+           so the menu's Apply reaches the 3D in play; HOS_RES_SCALE below stays over it) */
+        /* (host/res_follow.h: where the render targets' pool is held to its size, a 3D larger than any this run has had waits
+           for the next start, and the menu says so, HOS_OPT_RES_HELD; smaller ones are taken) */
+        static ResFollow follow = {-1, 0, 0};
+        static int env = -1;
+        if (env < 0) env = getenv("HOS_RES_SCALE") != NULL;
+        if (!env) {
+            extern int hos_rt_pool_pinned(void);
+            void rx_option_set(int id, int value);
+            const int asked = rx_option(3, -1), was = follow.scale, was_held = follow.held;
+            const int pinned = asked > 0 && asked != was ? hos_rt_pool_pinned() : 0;   /* (asked only when it matters) */
+            const int what = res_follow(&follow, res_dyn, asked, pinned);
+            if (what == RES_TAKE) {
+                if (was > 0) hos_log("vi: resolution: the 3D's scale %.3f, was %.3f (the menu's Apply)", follow.scale / 10000.0, was / 10000.0);
+                if (was_held) rx_option_set(HOS_OPT_RES_HELD, 0);
+                const float v = follow.scale / 10000.0f;
+                memcpy((void *)&hos_fixed_scale_bits, &v, 4);
+            } else if (what == RES_HOLD) {
+                hos_log("vi: resolution: the 3D's scale %.3f is kept for the next start: the render targets' pool is held to its "
+                        "size at this output, and %.3f is the largest this run has had", asked / 10000.0, follow.largest / 10000.0);
+                rx_option_set(HOS_OPT_RES_HELD, asked);
+            } else if (what == RES_FREE) {
+                rx_option_set(HOS_OPT_RES_HELD, 0);
+            }
         }
     }
     {
@@ -510,6 +763,22 @@ static void realtime_step(int64_t now) {
     }
     const uint64_t mod = hos_gfx_module;
     if (!mod) return;
+    /* ((Triforce, 11-22, the performance audit's PRESENT-30) what the frames are paced by: the cap, or 240 while a movie
+       plays at the 60 cap (pace_fps). The limiter, the step and the game's rate below follow it, as they followed the cap */
+    {   /* ((Triforce) the Frame rate cap row as it is now: fps_max takes a change from here, and the pace, the limiter, the
+           game's rate and its step below follow it as they follow a movie's pace) */
+        int rx_option(int id, int otherwise);
+        fps_row_asked = rx_option(HOS_OPT_FPS_CAP_ROW, -100);
+    }
+    const int pace = pace_fps();
+    __atomic_store_n(&step_pace, pace, __ATOMIC_RELAXED);   /* ((Triforce) carry_fractions: the game's threads read it) */
+    {   /* (when that comes back down to 60: a rate above 60 left in the game's slot goes back with it, movie_pace.h) */
+        static int before;
+        int *slot = (int *)GP(mod + 0x2c8);
+        const int was = *slot, back = movie_pace_slot(was, before, pace);
+        if (back != was) *slot = back;
+        before = pace;
+    }
     {   /* (hookshot) The frame limiter (f_8042cd20 sleeps to 1 / +0xfc). The engine's adaptive controller writes +0xfc when
            variable refresh is on (+0x231, f_804fc0f0), any rate from 40 up. HOS_FPS_TARGET=<fps>: that rate kept, 0: left alone;
            HOS_FPS_LOG=1: what the game asks for, every 300 presents */
@@ -528,18 +797,25 @@ static void realtime_step(int64_t now) {
             memcpy(&game_clock, GP(hos_step_probe + 0xd58), 8);
             if (at_before && now > at_before) {
                 const double rate = (game_clock - clock_before) * 1e9 / (double)(now - at_before);
-                hos_log("vi: game clock %.1f: %.2f a second of wall time (speed %.3f) at %.1f fps", game_clock, rate, rate / 60.0,
-                        300e9 / (double)(now - at_before));
+                hos_log("vi: game clock %.1f: %.2f a second of wall time (speed %.3f) at %.1f fps; now_ns=%lld", game_clock, rate, rate / 60.0,
+                        300e9 / (double)(now - at_before), (long long)now);
             }
             clock_before = game_clock, at_before = now;
         }
         if (target && *limit > 0 && *limit < target) *limit = target;
-        if (fps_max() > 60 && *limit > 0 && *limit < fps_max()) *limit = fps_max();
+        /* ((Triforce, 11-22, PRESENT-30) raised to the pace above 60 as before, and now put back where it was once the
+           pace is 60 again: it was raised once and never lowered, which a cap that never changed did not need) */
+        static MovieLimit raised;
+        const int was = *limit, to = movie_pace_limit(&raised, was, pace);
+        if (to != was) *limit = to;
     }
     /* (the Insert menu's Game speed "per frame": a frame is a 60th of a second of game time. Not past 60 fps: the game would run
        faster than real time, so a cap above 60 keeps the real-time step whatever that row says) */
     /* (nor under 60: a cap of 30 would be the game at half speed for good) */
-    if (!rx_option(0, 1) && fps_max() == 60) {
+    if (!rx_option(0, 1) && pace == 60) {
+        /* (a movie's 240 pacing left the timed step (1/240 s) there: the game's own step again, or the game ran at a quarter
+           of its speed at a full 60 fps after the first movie, 0.7.0 "extreme slowmo") */
+        __atomic_store_n(&hos_frame_seconds_bits, 0, __ATOMIC_RELAXED);
         int *slot = (int *)GP(mod + 0x2c8);
         if (*slot >= 15 && *slot <= 60) *slot = 60;
         return;
@@ -549,6 +825,12 @@ static void realtime_step(int64_t now) {
     static unsigned count, next;
     static long long steps;
     static StepSteady steady;   /* ((Triforce) HOS_STEP_STEADY=1, below) */
+    {   /* ((Triforce, 11-22, PRESENT-30) a change of the pace, a movie's start or its end: the step's average starts
+           again, as after a load, since the intervals before it were paced by another period) */
+        static int paced;
+        if (paced && paced != pace) { count = next = 0; carry = 0; step_steady_reset(&steady); }
+        paced = pace;
+    }
     const double dt = (now - last) / 1e9;
     last = now;
     if (dt <= 0 || dt > 0.25) { count = next = 0; carry = 0; step_steady_reset(&steady); return; }   /* (a load: the average starts again) */
@@ -565,12 +847,14 @@ static void realtime_step(int64_t now) {
     /* (hookshot) A cap above 60: the engine's own rate is 60 / <whole display intervals>, and its controller puts 60 back over a
        higher +0x2c8 before the step is made from it, so every frame still stepped 1/60 s and the game ran fps / 60 times too fast.
        The step is then the frames' own time at the two places the engine makes it (nx2/oot_patches.py, hos_frame_seconds_bits):
-       this same average, at most 1/15 s as below and at least 1/240 s, and the rate under it stays the engine's, 60 at most.
+       this same average, at most 1/15 s as below and at least 1/240 s (1 / the cap above 240: Uncapped, a 1000th; a shorter frame
+       stepped a 240th ran the game fast), and the rate under it stays the engine's, 60 at most.
        HOS_FPS_STEP=0, or a lift without the hook (hos_step_probe unset): the rate up to the cap, as before */
     static int timed_step = -1;
     if (timed_step < 0) timed_step = !(getenv("HOS_FPS_STEP") && !atoi(getenv("HOS_FPS_STEP")));
-    const int timed = fps_max() > 60 && timed_step && hos_step_probe;
-    const int top = timed ? 60 : fps_max();
+    const int timed = pace > 60 && timed_step && hos_step_probe;
+    const int top = timed ? 60 : pace;
+    const double shortest = 1.0 / (pace > 240 ? pace : 240);   /* ((Triforce) the timed step's floor: a 240th, or the cap's above it) */
     /* (Triforce, after NX2navi's steady step: host/step_steady.h) HOS_STEP_STEADY (on unless =0): the step is not the mean of the last five
        intervals but that of the last 12 without their longest and shortest, the paced period where it is within 3% of it, and
        what the display showed and the game was not given repaid at a 64th a frame (10% of the step at most), within the bounds
@@ -585,11 +869,11 @@ static void realtime_step(int64_t now) {
             steady_on = !(getenv("HOS_STEP_STEADY") && *getenv("HOS_STEP_STEADY") && atoi(getenv("HOS_STEP_STEADY")) == 0);
             if (steady_on) hos_log("vi: the steady step: 12 intervals without their longest and shortest, the paced period within 3%%, a hitch repaid slowly (HOS_STEP_STEADY=0: off)");
         }
-        if (steady_on) secs_avg = step_steady(&steady, dt, (double)pace_period_ns / 1e9, timed ? 1.0 / 240.0 : 1.0 / top, 4.0 / 60.0);
+        if (steady_on) secs_avg = step_steady(&steady, dt, (double)pace_period_ns / 1e9, timed ? shortest : 1.0 / top, 4.0 / 60.0);
     }
     if (timed) {
         const double secs = secs_avg;
-        const float f = (float)(secs > 4.0 / 60.0 ? 4.0 / 60.0 : secs < 1.0 / 240.0 ? 1.0 / 240.0 : secs);
+        const float f = (float)(secs > 4.0 / 60.0 ? 4.0 / 60.0 : secs < shortest ? shortest : secs);
         uint32_t bits;
         memcpy(&bits, &f, 4);
         __atomic_store_n(&hos_frame_seconds_bits, bits, __ATOMIC_RELAXED);   /* (read by the game's threads) */
@@ -598,7 +882,7 @@ static void realtime_step(int64_t now) {
     }
     const double ratio = secs_avg * 60.0;
     int *slot = (int *)GP(mod + 0x2c8);
-    if (*slot < 15 || *slot > (fps_max() > 60 ? fps_max() : 60)) {   /* (under a cap below 60 it starts at the game's 60) */
+    if (*slot < 15 || *slot > (pace > 60 ? pace : 60)) {   /* (under a cap below 60 it starts at the game's 60) */
         static int logged;
         if (!logged++) hos_log("vi: the graphics module's frame rate reads %d: no real-time step", *slot);
         return;
@@ -672,10 +956,20 @@ static int64_t steady_period(int64_t base, int64_t now) {
     const int64_t other = (int64_t)__atomic_exchange_n(&frame_waited_other_ns, 0, __ATOMIC_RELAXED);
     const int handed = __atomic_exchange_n(&frame_handed, 0, __ATOMIC_RELAXED) != 0;
     frame_waited_own_ns = 0, last = now;
-    if (mode < 0) {
-        const char *e = getenv("HOS_FPS_STEADY");
-        mode = e && *e ? atoi(e) : hos_ini_option("steady_frame_rate", PACE_STEADY_OFF);
-        if (mode < PACE_STEADY_OFF || mode > PACE_STEADY_REFRESH) mode = PACE_STEADY_OFF;
+    {   /* ((Triforce, 11-26) the row as it is now (steady_mode): another choice in play starts its set again, from the cap, as a
+           start does; Off lets the frames go at once, and the renderer no longer holds them to a Steady period */
+        const int want = steady_mode();
+        if (want != mode) {
+            if (mode >= 0)
+                hos_log("vi: steady frame rate: %s now (the Frame pacing row, in play)",
+                        want == PACE_STEADY_OFF ? "off" : want == PACE_STEADY_REFRESH ? "steps of the display's refresh" : "any rate");
+            if (mode > PACE_STEADY_OFF) {
+                pace_steady_reset(&steady);
+                rx_option_set(HOS_OPT_PACE_STEADY, 0);
+            }
+            mode = want, cap = 0, frames = 0;
+            window.n = window.frames = 0, window.own = window.other = window.held = 0, window.since = now;
+        }
     }
     if (mode == PACE_STEADY_OFF) return base;
     frames++;
@@ -733,7 +1027,22 @@ static int64_t steady_period(int64_t base, int64_t now) {
     return p;
 }
 /* HOS_PRESENT_TRACE=<csv>: native game present-call returns, not GPU completion or display times.
-   Uses the existing frame ID/clock; a forced stop can lose the last second of buffered present records. */
+   Uses the existing frame ID/clock; a forced stop can lose the last second of buffered present records.
+   ((Triforce, 11-24, after Source A's) with each present call's phases (nvn_native.c nvnQueuePresentTexture, through
+   hos_vi_present_phases): its start, the renderer's present begun and ended, and the virtual core back; 0 where not measured.
+   A long interval then says whether the renderer's present or the virtual core's return held it) */
+static int64_t present_phases[4];   /* (the present being traced: hos_vi_present_phases, read and cleared by present_trace) */
+int hos_vi_present_trace_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *path = getenv("HOS_PRESENT_TRACE");
+        enabled = path && *path;
+    }
+    return enabled;
+}
+void hos_vi_present_phases(const int64_t phases[4]) {
+    for (int i = 0; i < 4; i++) present_phases[i] = phases[i];
+}
 static void present_trace(int64_t frame, int64_t now) {
     static FILE *file;
     static char buffer[64 * 1024];
@@ -748,12 +1057,15 @@ static void present_trace(int64_t frame, int64_t now) {
         }
         if (file) {
             setvbuf(file, buffer, _IOFBF, sizeof buffer);
-            fputs("frame,return_ns,interval_ns\n", file);
+            fputs("frame,return_ns,interval_ns,present_begin_ns,renderer_begin_ns,renderer_end_ns,vcore_back_ns\n", file);
             flushed = now;
         }
     }
     if (!file) return;
-    fprintf(file, "%lld,%lld,%lld\n", (long long)frame, (long long)now, (long long)(frame > 1 ? now - last : 0));
+    fprintf(file, "%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", (long long)frame, (long long)now,
+            (long long)(frame > 1 ? now - last : 0), (long long)present_phases[0], (long long)present_phases[1],
+            (long long)present_phases[2], (long long)present_phases[3]);
+    for (int i = 0; i < 4; i++) present_phases[i] = 0;
     last = now;
     if (now - flushed >= 1000000000LL) {
         fflush(file);
@@ -774,11 +1086,12 @@ void hos_vi_native_presented(void) {
         if (ms) hos_sleep_ns(ms * 1000000LL);
     }
     /* (a cap under 60 paces by itself, whatever interval the game asked for while Monitor's rate was not known yet) */
-    const int interval = fps_max() < 60 ? 1 : present_interval;
+    const int interval = n64_pace_interval(n64_rate, fps_max() < 60 ? 1 : present_interval);   /* ((N64 Classic) 1 at its rate) */
     const int64_t now = hos_now_ns();
     { void hos_bench_present(int64_t now); hos_bench_present(now); }   /* ((Triforce) benchmark mode: every present's interval) */
     /* ((Triforce) the Steady frame rate row: a period this PC holds in the scene, never shorter than the cap's) */
-    const int64_t period = steady_period(1000000000LL / fps_max() * interval, now);
+    movie_pace_decide();   /* ((Triforce, 11-22, PRESENT-30) once a present: 240 while a movie plays at the 60 cap) */
+    const int64_t period = steady_period(1000000000LL / pace_fps() * interval, now);
     pace_period_ns = period;   /* (Triforce: what another limiter is given to hold in this file's place, pace_handed) */
     realtime_step(now);
     /* (behind by more than a frame: the next one is paced from now, with no burst to catch up) */

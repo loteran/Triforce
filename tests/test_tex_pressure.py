@@ -100,7 +100,7 @@ def check_source(tex, dev):
     # (the step is judged once it is known whether a render target drew over the texture, and before anything else of the
     # pass is done with it: the finalized ones' cap, the let-go count, the choice)
     in_order("vk_texture.cpp texture_sweep (the step)", sweep,
-             ["const bool overwritten = shifted || drawn_over(tex);",
+             ["const bool overwritten = shifted || drawn_over(tex) || stale;",
               "if (!sweep && !overwritten && tex_pressure::stepped(press.step, live_chosen)) continue;",
               "if (finalized_kept && keep_finalized(tex)) {", "if (gone_early) let_go_n++", "evict.push_back({tex,",
               "        if (!overwritten) live_chosen++;", "press.next = frame_no + tex_pressure::kNextLook;",
@@ -109,7 +109,7 @@ def check_source(tex, dev):
     end = block(sweep, "for (const Evict& e : evict) {   // (and each one's bookkeeping and its end, as before)")
     need("vk_texture.cpp texture_sweep (each texture's end)", end,
          ["evicted_from_memory[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = tex->guest_size;",
-          "destroy_later(*tex);", "forget_gpu(tex);", "gone.push_back(tex);"])
+          "destroy_later(*tex);", "forget_gpu(tex);", "gone.insert(tex);"])
     need("docs/development.md", dev, ["`RX_VK_TEX_PRESSURE=0` or `=<pct>`", "`RX_VK_TEX_STEP=<n>`", "`RX_VK_TEX_COMMIT_FREE_MB=<MB>`"])
     # (keep taken: each look that takes a let-go texture back notes the gap, before it forgets the let-go; an early look
     # before the parallel replay's segments is no take-back; the let-go rule waits by it in both its places)

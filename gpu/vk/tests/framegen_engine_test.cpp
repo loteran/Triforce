@@ -53,10 +53,10 @@ int main() {
         f.vendor = V::Amd;
         check("amd chosen on purpose, not an AMD GPU: the library", fe::choose(f).engine == E::AmdLibrary);
     }
-    check("auto 3x: never AMD's library", pick(V::Auto, 3, false, true, true) == E::Flow);
-    check("auto Auto-row: never AMD's library", pick(V::Auto, 1, false, true, true) == E::Flow);
+    check("auto 3x: never AMD's library", pick(V::Auto, 3, false, true, false) == E::Flow);
+    check("auto Auto-row: never AMD's library", pick(V::Auto, 1, false, true, false) == E::Flow);
     check("auto Auto-row: DLSS-G where it runs", pick(V::Auto, 1, true, true, true) == E::DlssG);
-    check("auto 8x: the flow", pick(V::Auto, 8, false, true, true) == E::Flow);
+    check("auto 8x: the flow", pick(V::Auto, 8, false, true, false) == E::Flow);
     // the row off, or the interpolation off for the run
     check("row off: none", pick(V::Auto, 0, true, true, true) == E::None);
     {
@@ -69,14 +69,16 @@ int main() {
     check("nvidia: none where DLSS-G cannot run", pick(V::Nvidia, 2, false, true, true) == E::None);
     // amd: the library where it can, Triforce's own where it cannot, never DLSS-G
     check("amd: the library even with DLSS-G there", pick(V::Amd, 2, true, true, true) == E::AmdLibrary);
-    check("amd 3x: Triforce's flow", pick(V::Amd, 3, true, true, true) == E::Flow);
+    check("amd 3x: Triforce's flow", pick(V::Amd, 3, true, true, false) == E::Flow);
     check("amd: no library: Triforce's passes", pick(V::Amd, 2, true, false, true) == E::Fsr3fi);
     check("amd: no library, no passes: flow", pick(V::Amd, 2, true, false, false) == E::Flow);
     // triforce: its own alone
     check("triforce 2x: its passes", pick(V::Triforce, 2, true, true, true) == E::Fsr3fi);
     check("triforce 2x without the passes: flow", pick(V::Triforce, 2, true, true, false) == E::Flow);
-    check("triforce 4x: flow", pick(V::Triforce, 4, true, true, true) == E::Flow);
-    check("triforce Auto: flow", pick(V::Triforce, 1, true, true, true) == E::Flow);
+    check("triforce 4x: flow", pick(V::Triforce, 4, true, true, false) == E::Flow);
+    check("triforce 4x, Frame generation by AMD FSR 3.1: its passes", pick(V::Triforce, 4, true, true, true) == E::Fsr3fi);
+    check("auto 3x, Frame generation by AMD FSR 3.1: its passes, never AMD's library", pick(V::Auto, 3, false, true, true) == E::Fsr3fi);
+    check("triforce Auto: flow", pick(V::Triforce, 1, true, true, false) == E::Flow);
     // every choice says why when it is not the first of the order; the first says nothing in auto
     check("auto DLSS-G: nothing to say", !std::strlen(fe::choose(facts(V::Auto, 2, true, true, true)).why));
     check("auto AMD: says DLSS-G cannot", std::strlen(fe::choose(facts(V::Auto, 2, false, true, true)).why) > 0);
