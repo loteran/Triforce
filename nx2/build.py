@@ -2329,7 +2329,10 @@ def main():
             # 77-minute build. -fsyntax-only: nothing is written. HOOKSHOT_FSR / HOOKSHOT_NGX_SDK / HOOKSHOT_RENODX add their files)
             checks = [j for j in vk_jobs if os.path.dirname(j[1]) == vk and j[1].endswith(".cpp")]
             def syntax(job):
-                r = subprocess.run([job[0]] + job[3] + ["-fsyntax-only", job[1]], capture_output=True, text=True)
+                # (linux fork: without the renderer's -MD (DEPFILE_JOBS, Triforce 0.7), which wrote a depfile into the current folder,
+                # the AppImage's read-only tree on a player's PC)
+                flags = [f for f in job[3] if f not in ("-MD", "-MMD")]
+                r = subprocess.run([job[0]] + flags + ["-fsyntax-only", job[1]], capture_output=True, text=True)
                 return job[1], r.returncode, (r.stdout + r.stderr)
             bad = 0
             with concurrent.futures.ThreadPoolExecutor(max(1, a.jobs)) as ex:
